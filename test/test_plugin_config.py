@@ -24,6 +24,7 @@ def migration_methods(config):
         '_do_migration_task', '_insert_rows_with_diagnostics', '_prepare_api_write_rows',
         '_migration_error_signature', '_is_probably_row_level_postgrest_error',
         '_prepare_migration_rows', 'conflict_field_for_mapping', 'mapping_columns',
+        '_validate_migration_conflict_keys',
     }
     plugin.body = [node for node in plugin.body if isinstance(node, ast.FunctionDef) and node.name in names]
     namespace = {'CONFIG': config, 'PostgRESTError': client_module.PostgRESTError, 're': re}
@@ -148,6 +149,69 @@ class PluginConfigTests(unittest.TestCase):
         ], client)
         client.insert.assert_not_called()
         self.assertEqual(result['errors_count'], 1)
+
+    def test_duplicate_commune_codes_are_rejected_before_any_network_request(self):
+        plugin = migration_methods(PluginConfig(migration_batch_size=2))
+        task = Mock()
+        task.isCanceled.return_value = False
+        client = Mock()
+        rows = [
+            {'id': 1, 'c_com': 515301, 'uuid_com': 'first-uuid'},
+            {'id': 2, 'c_com': 515302, 'uuid_com': 'second-uuid'},
+            {'id': 3, 'c_com': '515301', 'uuid_com': 'duplicate-uuid'},
+        ]
+        result = plugin._do_migration_task(task, [('Commune', 'commune', 'c_com', rows)], client)
+        client.select.assert_not_called()
+        client.insert.assert_not_called()
+        self.assertEqual(result['errors_count'], 3)
+        diagnostic = '\n'.join(result['results'])
+        self.assertIn('c_com=515301 (lignes 1 et 3)', diagnostic)
+        self.assertIn('aucune écriture tentée', diagnostic)
+        self.assertEqual(rows[0]['id'], 1)
+
+    def test_composite_conflict_key_checks_the_whole_key(self):
+        plugin = migration_methods(PluginConfig())
+        plugin._validate_migration_conflict_keys([
+            {'id': 1, 'uuid_membre': 'first'},
+            {'id': 1, 'uuid_membre': 'second'},
+        ], 'id,uuid_membre')
+        with self.assertRaisesRegex(ValueError, 'id=1, uuid_membre=first'):
+            plugin._validate_migration_conflict_keys([
+                {'id': 1, 'uuid_membre': 'first'},
+                {'id': 1, 'uuid_membre': 'first'},
+            ], 'id,uuid_membre')
+
+    def test_null_or_missing_conflict_keys_are_left_to_server_validation(self):
+        plugin = migration_methods(PluginConfig())
+        plugin._validate_migration_conflict_keys([
+            {}, {}, {'id': None}, {'id': None}, {'id': ''}, {'id': ''},
+        ], 'id')
+
+    def test_duplicate_layer_does_not_prevent_other_layers_from_migrating(self):
+        plugin = migration_methods(PluginConfig())
+        task = Mock()
+        task.isCanceled.return_value = False
+        client = Mock()
+        result = plugin._do_migration_task(task, [
+            ('Commune', 'commune', 'c_com', [{'c_com': 1}, {'c_com': 1}]),
+            ('Other', 'other', 'id', [{'id': 2}]),
+        ], client)
+        client.insert.assert_called_once()
+        self.assertEqual(client.insert.call_args.args, ('other', [{'id': 2}]))
+        self.assertEqual(result['errors_count'], 2)
+
+    def test_server_cardinality_error_is_not_split_and_retried(self):
+        plugin = migration_methods(PluginConfig())
+        plugin._format_postgrest_error = Mock(return_value='Duplicate conflict keys')
+        client = Mock()
+        client.insert.side_effect = client_module.PostgRESTError(
+            500, 'Internal Server Error', '', 'POST', 'commune', '',
+            {'code': '21000', 'message': 'ON CONFLICT DO UPDATE command cannot affect row a second time'},
+        )
+        self.assertEqual(plugin._insert_rows_with_diagnostics(
+            client, 'commune', [{'c_com': 1}, {'c_com': '01'}], 'c_com', 'Commune', 0, [],
+        ), (0, 2))
+        client.insert.assert_called_once()
 
     def test_unique_conflict_does_not_discard_other_valid_rows(self):
         plugin = migration_methods(PluginConfig())

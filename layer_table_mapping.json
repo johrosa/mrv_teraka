@@ -775,6 +775,19 @@
                 "uuid_utilisation_arbre"
             ]
         },
+        "distrits": {
+            "endpoint": "distrits",
+            "geom_field": "geom",
+            "pk_field": "id",
+            "columns": [
+                "id",
+                "uuid_dist",
+                "c_dist",
+                "geom",
+                "region",
+                "district"
+            ]
+        },
         "bosquet_area_inventaire_espece": {
             "endpoint": "bosquet_area_inventaire_espece",
             "pk_field": "id",
@@ -1460,6 +1473,18 @@
                 "c_com",
                 "chemin",
                 "external_url"
+            ]
+        },
+        "regions": {
+            "endpoint": "regions",
+            "geom_field": "geom",
+            "pk_field": "id",
+            "columns": [
+                "id",
+                "uuid_reg",
+                "c_reg",
+                "geom",
+                "region"
             ]
         },
         "gazette": {

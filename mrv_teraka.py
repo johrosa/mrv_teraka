@@ -2690,6 +2690,7 @@ class MrvTeraka:
         explanations = {
             '23503': "Clé étrangère manquante: une donnée liée n'existe pas encore dans la table parente.",
             '23505': "Doublon: une valeur unique existe déjà.",
+            '21000': "Plusieurs lignes du même lot ont la même clé d'upsert. Corriger les doublons dans la couche source.",
             '23502': "Champ obligatoire manquant: une colonne NOT NULL reçoit une valeur vide.",
             '22P02': "Format invalide: souvent un UUID, nombre ou date mal formé.",
             '42804': "Type de donnée incompatible avec la colonne cible.",
@@ -2770,7 +2771,7 @@ class MrvTeraka:
     def _is_probably_row_level_postgrest_error(exc):
         if not isinstance(exc, PostgRESTError):
             return False
-        return str(exc.code or '') in {'23503', '23505', '23502', '21000', '22P02', '22007', '22008', '22003', '23514'}
+        return str(exc.code or '') in {'23503', '23505', '23502', '22P02', '22007', '22008', '22003', '23514'}
 
     @staticmethod
     def _migration_error_signature(exc):
@@ -2801,8 +2802,39 @@ class MrvTeraka:
         return prepared_rows
 
     @staticmethod
+    def _validate_migration_conflict_keys(rows, conflict_field):
+        """Refuser les clés répétées avant toute écriture de la couche."""
+        columns = [column.strip() for column in str(conflict_field or '').split(',') if column.strip()]
+        if not columns:
+            return
+        seen, examples, duplicate_count = {}, [], 0
+        for index, row in enumerate(rows, start=1):
+            if not isinstance(row, dict):
+                continue
+            values = [row.get(column) for column in columns]
+            # Les clés absentes/NULL restent soumises à la validation du serveur.
+            if any(value is None or value == '' for value in values):
+                continue
+            key = tuple(str(value) for value in values)
+            if key in seen:
+                duplicate_count += 1
+                if len(examples) < 5:
+                    label = ', '.join(f'{column}={str(value)[:80]}' for column, value in zip(columns, values))
+                    examples.append(f'{label} (lignes {seen[key]} et {index})')
+            else:
+                seen[key] = index
+        if duplicate_count:
+            raise ValueError(
+                f"Doublons dans la clé d'upsert ({', '.join(columns)}): "
+                f"{duplicate_count} ligne(s) répètent une clé déjà présente. "
+                f"Exemples: {'; '.join(examples)}. "
+                "Corriger les doublons dans la couche QGIS avant de relancer la migration."
+            )
+
+    @staticmethod
     def _prepare_migration_rows(postgrest_client, endpoint, rows, conflict_field):
         prepared = MrvTeraka._prepare_api_write_rows(rows, conflict_field)
+        MrvTeraka._validate_migration_conflict_keys(prepared, conflict_field)
         endpoint_name = str(endpoint).strip('/').split('/')[-1].lower()
         if endpoint_name in {'commune', 'communes'} and conflict_field == 'c_com':
             # Garder également les UUID des communes déjà présentes. Les nouvelles
@@ -3223,7 +3255,10 @@ class MrvTeraka:
             if hasattr(self.dockwidget, 'refreshFromApiButton'):
                 self.dockwidget.refreshFromApiButton.setEnabled(True)
             self.dockwidget.set_status_message("Erreur de chargement API", color="red")
-            self.show_error(self.tr(u'Erreur'), f"{exc}\n\n{tb}")
+            details = exc.user_message() if isinstance(exc, PostgRESTError) else str(exc)
+            self.dockwidget.merginResultsTextEdit.insertPlainText(f"\n{details}\n\n{tb}\n")
+            # Garder l'exception structurée pour le viewer HTTP (statut, URL, corps).
+            self.show_error(self.tr(u'Erreur'), exc)
 
         def on_progress(value, message):
             self.set_progress(value, message)

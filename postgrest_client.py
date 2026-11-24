@@ -89,6 +89,8 @@ class PostgREST:
     - PostgREST standalone (http://localhost:3000)
     - PostgREST via Django (http://localhost:8000/api)
     """
+
+    MAX_READ_URL_LENGTH = 4000
     
     def __init__(self, api_base_url: str, mode: PostgRESTMode = PostgRESTMode.DJANGO):
         """
@@ -359,6 +361,33 @@ class PostgREST:
 
         return parsed_body
 
+    def _split_commune_read_filters(self, table, select, filters, page_size):
+        """Borner les URL des lectures par liste de codes commune numériques."""
+        def request_length(candidate):
+            # Réserver la place nécessaire aux offsets des pages suivantes.
+            params = {'select': select, **candidate, 'limit': str(page_size), 'offset': str(2**63 - 1)}
+            return len(self._build_url(table, params).encode('utf-8'))
+
+        if request_length(filters) <= self.MAX_READ_URL_LENGTH:
+            return [filters]
+        value = filters.get('c_com', '')
+        if not isinstance(value, str) or not re.fullmatch(r'in\.\(\s*-?\d+(?:\s*,\s*-?\d+)*\s*\)', value):
+            return [filters]
+
+        # Une valeur répétée dans IN ne doit pas faire relire la même commune.
+        codes = list(dict.fromkeys(str(int(code.strip())) for code in value[4:-1].split(',')))
+
+        def partition(values):
+            candidate = dict(filters, c_com='in.({})'.format(','.join(values)))
+            if len(values) > 1 and request_length(candidate) > self.MAX_READ_URL_LENGTH:
+                midpoint = len(values) // 2
+                yield from partition(values[:midpoint])
+                yield from partition(values[midpoint:])
+            else:
+                yield candidate
+
+        return list(partition(codes))
+
     def select(
         self,
         table: str,
@@ -392,6 +421,25 @@ class PostgREST:
             page_size = CONFIG.page_size
         if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size <= 0:
             raise ValueError('page_size doit être un entier strictement positif')
+
+        # Les chargements de couches lisent tous les résultats sans tri global.
+        # Des listes IN disjointes conservent ce résultat, avec pagination pour
+        # chaque liste. Ne pas modifier la sémantique des tris, limites, offsets
+        # ou agrégations en les appliquant séparément à plusieurs requêtes.
+        if (filters and not order and 'order' not in filters and auto_paginate
+                and limit is None and not offset
+                and not re.search(r'\b(?:count|sum|avg|min|max)\s*\(', select)):
+            filter_groups = self._split_commune_read_filters(table, select, filters, page_size)
+            if len(filter_groups) > 1:
+                all_data = []
+                for filter_group in filter_groups:
+                    all_data.extend(self.select(
+                        table, select=select, filters=filter_group, page_size=page_size,
+                        show_error_ui=show_error_ui,
+                    ))
+                return all_data
+            filters = filter_groups[0]
+
         all_data = []
         current_offset = offset or 0
         remaining_limit = limit

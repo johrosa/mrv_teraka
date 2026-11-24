@@ -33,6 +33,29 @@ def plugin_methods(namespace):
 
 
 class ConnectionSessionTests(unittest.TestCase):
+    def test_load_error_preserves_http_exception_and_full_diagnostics(self):
+        tree = ast.parse((ROOT / 'mrv_teraka.py').read_text(encoding='utf-8'))
+        plugin_node = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'MrvTeraka')
+        load_method = next(node for node in plugin_node.body if isinstance(node, ast.FunctionDef) and node.name == 'load_database_data')
+        callback = next(node for node in load_method.body if isinstance(node, ast.FunctionDef) and node.name == 'on_error')
+        plugin = Mock()
+        plugin.tr = lambda text: text
+        namespace = {'self': plugin, 'PostgRESTError': client_module.PostgRESTError}
+        exec(compile(ast.Module(body=[callback], type_ignores=[]), str(ROOT / 'mrv_teraka.py'), 'exec'), namespace)
+        error = client_module.PostgRESTError(
+            504, 'Gateway Timeout', 'http://server/api/data/commune', 'GET', 'commune',
+            '<html><body>504 Gateway Timeout nginx</body></html>',
+        )
+        traceback_text = 'Traceback: ' + 'complete diagnostic ' * 100
+        namespace['on_error'](error, traceback_text)
+        plugin.show_error.assert_called_once_with('Erreur', error)
+        diagnostic = plugin.dockwidget.merginResultsTextEdit.insertPlainText.call_args.args[0]
+        self.assertIn('HTTP 504 Gateway Timeout', diagnostic)
+        self.assertIn('Requête GET commune', diagnostic)
+        self.assertIn(traceback_text, diagnostic)
+        plugin.dockwidget.loadDbButton.setEnabled.assert_called_once_with(True)
+        plugin.dockwidget.refreshFromApiButton.setEnabled.assert_called_once_with(True)
+
     def test_connection_probe_preserves_server_error(self):
         client = client_module.PostgREST('http://127.0.0.1:8051')
         client.set_auth_token('test-token')
