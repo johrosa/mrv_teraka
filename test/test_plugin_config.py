@@ -62,8 +62,9 @@ class PluginConfigTests(unittest.TestCase):
             '[migration]\nbatch_size=2\nrepeated_error_limit=3\n'
             '[postgrest]\npage_size=4\nrequest_timeout=45\nconnection_timeout=6\n'
             'auth_timeout=25\nconnection_check_interval=90\n'
+            'read_retries=4\nread_retry_delay=2\nreference_page_size=3\n'
         )
-        self.assertEqual(config, PluginConfig(2, 3, 4, 45, 6, 25, 90))
+        self.assertEqual(config, PluginConfig(2, 3, 4, 45, 6, 25, 90, 4, 2, 3))
 
     def test_migration_sends_all_rows_in_configured_batches(self):
         plugin = migration_methods(PluginConfig(migration_batch_size=2))

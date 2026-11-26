@@ -113,6 +113,10 @@ class DataValidationDialog(QDialog):
             self.full_collected_data = {'default': self.full_collected_data}
         if isinstance(self.full_original_data, list):
             self.full_original_data = {'default': self.full_original_data}
+        self.full_collected_data = {
+            table_name: [dict(row) for row in rows]
+            for table_name, rows in self.full_collected_data.items()
+        }
 
         # Table active
         self.current_table = next(iter(self.full_collected_data.keys())) if self.full_collected_data else 'default'
@@ -133,6 +137,14 @@ class DataValidationDialog(QDialog):
         self.table_selectors = []
         self.page_size_controls = []
         self._original_index_cache = {}
+        # Garder les valeurs terrain pour la comparaison, même après le repli
+        # automatique vers la base ou une correction manuelle.
+        self._comparison_collected_data = {
+            table_name: [dict(row) for row in rows]
+            for table_name, rows in self.full_collected_data.items()
+        }
+        self._comparison_sources = {}
+        self.apply_missing_value_defaults()
 
         self.collected_data = self.full_collected_data.get(self.current_table, [])
         self.original_data = self.full_original_data.get(self.current_table, [])
@@ -154,7 +166,10 @@ class DataValidationDialog(QDialog):
         title.setFont(title_font)
         layout.addWidget(title)
         
-        desc = QLabel("1. Vérifiez les lignes retenues  2. Traitez les problèmes  3. Validez pour publier.")
+        desc = QLabel(
+            "1. Vérifiez les lignes retenues  2. Traitez les problèmes  3. Validez pour publier.\n"
+            "Par défaut, les valeurs terrain absentes ou vides conservent la valeur de la base."
+        )
         desc.setStyleSheet("color: gray; font-size: 10px;")
         layout.addWidget(desc)
 
@@ -700,11 +715,28 @@ class DataValidationDialog(QDialog):
         item_key = self.normalized_row_key(item, table_name=table_name)
         if item_key:
             original = self.original_index_for_table(table_name=table_name, original_data=original_rows).get(item_key)
-            if original is not None:
-                return original
+            # Une nouvelle clé ne doit pas hériter des données d'une autre
+            # ligne simplement parce qu'elle occupe la même position.
+            return original
         if fallback_index is not None and 0 <= fallback_index < len(original_rows):
             return original_rows[fallback_index]
         return None
+
+    def apply_missing_value_defaults(self):
+        """Compléter chaque ligne existante avant affichage et validation métier."""
+        for table_name, rows in self.full_collected_data.items():
+            originals = self.full_original_data.get(table_name, [])
+            for index, row in enumerate(rows):
+                original = self.original_for_item(
+                    row, index, table_name=table_name, original_data=originals,
+                )
+                if original is None:
+                    continue
+                for field, old_value in original.items():
+                    if ((field not in row or BusinessRulesEngine._is_empty(row[field]))
+                            and not BusinessRulesEngine._is_empty(old_value)):
+                        row[field] = old_value
+                        self._comparison_sources[(table_name, index, field)] = 'base'
 
     def on_validation_row_selected(self):
         """Affiche les détails de la ligne sélectionnée"""
@@ -1445,38 +1477,43 @@ class DataValidationDialog(QDialog):
         self.table_diff.setSortingEnabled(False)
         self.table_diff.setRowCount(0)
 
-        collected_item = self.collected_data[index]
+        final_values = self.collected_data[index]
+        collected_item = self._comparison_collected_data[self.current_table][index]
         original_item = self.original_for_item(collected_item, index) or {}
 
-        all_keys = sorted(list(set(list(collected_item.keys()) + list(original_item.keys()))))
+        all_keys = sorted(set(collected_item) | set(original_item) | set(final_values))
         self.table_diff.setRowCount(len(all_keys))
 
         for row, key in enumerate(all_keys):
             orig_val = original_item.get(key, "[absent]")
             coll_val = collected_item.get(key, "[absent]")
+            final_val = final_values.get(key, "[absent]")
+            source = self._comparison_sources.get((self.current_table, index, key), 'terrain')
 
             self.table_diff.setItem(row, 0, QTableWidgetItem(key))
 
             # Case à cocher pour BASE
             base_item = QTableWidgetItem(_compact_value_for_display(orig_val, key))
             base_item.setData(Qt.UserRole, _pack_full_value(orig_val))
+            base_item.setData(Qt.UserRole + 1, key in original_item)
             base_item.setToolTip(_compact_value_for_tooltip(orig_val, key))
             base_item.setFlags(base_item.flags() | Qt.ItemIsUserCheckable)
-            base_item.setCheckState(Qt.Unchecked)
+            base_item.setCheckState(Qt.Checked if source == 'base' else Qt.Unchecked)
             self.table_diff.setItem(row, 1, base_item)
 
-            # Case à cocher pour TERRAIN (par défaut)
+            # Case à cocher pour TERRAIN, sauf valeur absente ou vide.
             coll_item = QTableWidgetItem(_compact_value_for_display(coll_val, key))
             coll_item.setData(Qt.UserRole, _pack_full_value(coll_val))
+            coll_item.setData(Qt.UserRole + 1, key in collected_item)
             coll_item.setToolTip(_compact_value_for_tooltip(coll_val, key))
             coll_item.setFlags(coll_item.flags() | Qt.ItemIsUserCheckable)
-            coll_item.setCheckState(Qt.Checked)
+            coll_item.setCheckState(Qt.Checked if source == 'terrain' else Qt.Unchecked)
             self.table_diff.setItem(row, 2, coll_item)
 
             # Valeur finale (Éditable)
-            final_item = QTableWidgetItem(_compact_value_for_display(coll_val, key))
-            final_item.setData(Qt.UserRole, _pack_full_value(coll_val))
-            final_item.setToolTip(_compact_value_for_tooltip(coll_val, key))
+            final_item = QTableWidgetItem(_compact_value_for_display(final_val, key))
+            final_item.setData(Qt.UserRole, _pack_full_value(final_val))
+            final_item.setToolTip(_compact_value_for_tooltip(final_val, key))
             final_item.setFlags(final_item.flags() | Qt.ItemIsEditable)
             if orig_val != coll_val:
                 final_item.setBackground(QColor(255, 255, 200)) # Highlight
@@ -1516,7 +1553,13 @@ class DataValidationDialog(QDialog):
                 final_item.setText(_compact_value_for_display(chosen_val, field_name))
                 final_item.setToolTip(_compact_value_for_tooltip(chosen_val, field_name))
                 # Synchroniser avec les données collectées
-                self.collected_data[self.current_record_index][field_name] = chosen_val
+                self._comparison_sources[(self.current_table, self.current_record_index, field_name)] = (
+                    'base' if col == 1 else 'terrain'
+                )
+                if item.data(Qt.UserRole + 1) is False:
+                    self.collected_data[self.current_record_index].pop(field_name, None)
+                else:
+                    self.collected_data[self.current_record_index][field_name] = chosen_val
                 print(f"DEBUG: Choix pour {field_name} -> {chosen_val}")
                 self.table_diff.blockSignals(False)
             return
@@ -1524,7 +1567,13 @@ class DataValidationDialog(QDialog):
         # Mise à jour manuelle de la valeur finale (Colonne 3)
         if col == 3:
             new_value = item.text()
+            # Modifier les métadonnées ne doit pas réémettre itemChanged.
+            blocker = QSignalBlocker(self.table_diff)
             item.setData(Qt.UserRole, _pack_full_value(new_value))
+            self.table_diff.item(row, 1).setCheckState(Qt.Unchecked)
+            self.table_diff.item(row, 2).setCheckState(Qt.Unchecked)
+            del blocker
+            self._comparison_sources[(self.current_table, self.current_record_index, field_name)] = 'manual'
             print(f"DEBUG: Mise à jour {field_name} = {new_value}")
             self.collected_data[self.current_record_index][field_name] = new_value
 

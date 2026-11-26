@@ -13,13 +13,16 @@ CONFIG_PATH = Path(__file__).resolve().with_name('config.ini')
 
 @dataclass(frozen=True)
 class PluginConfig:
-    migration_batch_size: int = 1000
+    migration_batch_size: int = 500
     migration_repeated_error_limit: int = 10
-    page_size: int = 5000
+    page_size: int = 500
     request_timeout: int = 20
     connection_timeout: int = 5
     auth_timeout: int = 15
     connection_check_interval: int = 60
+    read_retries: int = 3
+    read_retry_delay: int = 1
+    reference_page_size: int = 100
 
 
 def load_config(path=CONFIG_PATH) -> PluginConfig:
@@ -60,6 +63,9 @@ def load_config(path=CONFIG_PATH) -> PluginConfig:
         connection_check_interval=positive_int(
             'postgrest', 'connection_check_interval', defaults.connection_check_interval,
         ),
+        read_retries=positive_int('postgrest', 'read_retries', defaults.read_retries),
+        read_retry_delay=positive_int('postgrest', 'read_retry_delay', defaults.read_retry_delay),
+        reference_page_size=positive_int('postgrest', 'reference_page_size', defaults.reference_page_size),
     )
 
 

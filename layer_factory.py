@@ -141,8 +141,8 @@ class LayerFactory:
 
         sample = items[0]
 
-        # URI pour une couche sans géométrie ("?" = aucune géométrie)
-        uri = "?"
+        # Le fournisseur mémoire QGIS attend le type "None".
+        uri = "None"
         layer = QgsVectorLayer(uri, layer_name, "memory")
         
         if not layer.isValid():

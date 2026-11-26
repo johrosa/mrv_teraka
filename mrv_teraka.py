@@ -21,7 +21,7 @@ from .layer_utils import is_geojson, create_vector_layer, create_vector_layer_fa
 from .utils import Utils
 
 from .postgrest_client import PostgREST, PostgRESTAuthenticator, PostgRESTMode, PostgRESTError
-from .config_postgrest import load_layer_mapping
+from .config_postgrest import load_layer_mapping, normalize_api_columns
 from .plugin_config import CONFIG
 from .auth_dialog import AuthDialog
 from .token_manager import TokenManager
@@ -969,7 +969,6 @@ class MrvTeraka:
         if not isinstance(rows, list):
             return rows
 
-        allowed_columns = self.mapping_columns(mapping)
         prepared_rows = []
         user_uuid = self.current_user_uuid()
         should_stamp_operator = add_user_uuid and user_uuid and self.mapping_has_column(mapping, 'uuid_operateur')
@@ -980,11 +979,7 @@ class MrvTeraka:
                 prepared_rows.append(row)
                 continue
 
-            prepared = {
-                key: value
-                for key, value in row.items()
-                if not allowed_columns or str(key).lower() in allowed_columns
-            }
+            prepared = normalize_api_columns(row, (mapping or {}).get('columns'), drop_unknown=True)
             if should_stamp_operator and not prepared.get('uuid_operateur'):
                 prepared['uuid_operateur'] = user_uuid
             if should_stamp_verifier and not prepared.get('uuid_verificateur'):
@@ -993,6 +988,17 @@ class MrvTeraka:
             prepared_rows.append(prepared)
 
         return prepared_rows
+
+    def normalize_validation_columns(self, data, mapping=None):
+        """Aligner les colonnes terrain avant comparaison et repli vers les anciennes valeurs."""
+        if isinstance(data, list):
+            return [normalize_api_columns(row, (mapping or {}).get('columns')) for row in data]
+        if isinstance(data, dict) and not is_geojson(data):
+            return {
+                endpoint: self.normalize_validation_columns(rows, self.get_mapping_for_endpoint(endpoint))
+                for endpoint, rows in data.items()
+            }
+        return data
 
     # ─────────────────────────────────────────────────────────────────────
     # FILTRES COMMUNES / SECTEURS
@@ -1014,13 +1020,15 @@ class MrvTeraka:
         if not self.dockwidget:
             return ""
         if hasattr(self.dockwidget, 'districtComboBox'):
-            text = self.dockwidget.districtComboBox.currentText()
-            return text.strip() if text else ""
+            # L'entrée « Tous les districts » porte une donnée vide.
+            # Son libellé ne doit jamais devenir une condition SQL.
+            value = self.dockwidget.districtComboBox.currentData()
+            return str(value).strip() if value is not None else ""
         return ""
 
     def sector_filter_column(self, mapping):
         columns = mapping.get('columns', []) if mapping else []
-        for candidate in ('secteur', 'district', 'nom_secteur', 'nom_district', 'commune'):
+        for candidate in ('district', 'nom_district', 'secteur', 'nom_secteur'):
             if candidate in columns:
                 return candidate
         return None
@@ -1028,6 +1036,7 @@ class MrvTeraka:
     def build_commune_filters(self):
         c_com_values = self.get_selected_commune_codes()
         sector = self.get_sector_filter_value()
+        communes_resolved = False
 
         if not c_com_values:
             if sector and self.postgrest:
@@ -1042,33 +1051,37 @@ class MrvTeraka:
                             auto_paginate=True
                         )
                         c_com_values = [str(r.get('c_com')) for r in rows if r.get('c_com')]
+                        communes_resolved = True
                     except Exception:
                         pass
 
-        return {'sector': sector, 'c_com_values': c_com_values}
+        return {
+            'sector': sector,
+            'c_com_values': c_com_values,
+            'communes_resolved': communes_resolved,
+        }
 
     def build_sector_filters(self, mapping, commune_context=None):
-        endpoint = mapping.get('endpoint') if mapping else None
+        """Sans critère applicable, lire toute la table via la pagination API."""
         c_com_values = (commune_context or {}).get('c_com_values', [])
         columns = mapping.get('columns', []) if mapping else []
         has_c_com = 'c_com' in columns
 
-        if endpoint == 'communes':
-            if c_com_values:
-                return {'c_com': 'in.({})'.format(','.join(c_com_values))}
-            sector = self.get_sector_filter_value()
-            if sector:
-                column = self.sector_filter_column(mapping)
-                return {column: f'eq.{sector}'} if column else {}
-            return {}
-
-        if not has_c_com:
-            return {}
-
-        if c_com_values:
+        if has_c_com and c_com_values:
             return {'c_com': 'in.({})'.format(','.join(c_com_values))}
 
-        return {self.EMPTY_FILTER_MARKER: True}
+        sector = (commune_context.get('sector', '') if commune_context is not None
+                  else self.get_sector_filter_value())
+        if sector:
+            column = self.sector_filter_column(mapping)
+            if column:
+                return {column: f'eq.{sector}'}
+            # Un filtre résolu avec succès mais sans commune correspondante
+            # ne doit pas élargir le chargement à toutes les communes.
+            if has_c_com and (commune_context or {}).get('communes_resolved'):
+                return {self.EMPTY_FILTER_MARKER: True}
+
+        return {}
 
     def is_empty_filter(self, filters):
         return isinstance(filters, dict) and bool(filters.get(self.EMPTY_FILTER_MARKER))
@@ -1105,13 +1118,19 @@ class MrvTeraka:
                     if self.is_empty_filter(filters):
                         original_payload[endpoint] = []
                     else:
-                        original_payload[endpoint] = self.postgrest.select(endpoint, filters=filters)
+                        original_payload[endpoint] = self.postgrest.select(
+                            endpoint, filters=filters,
+                            page_size=min(CONFIG.page_size, CONFIG.reference_page_size),
+                            show_error_ui=False,
+                        )
                 except Exception as exc:
-                    errors.append(f"{endpoint}: {exc}")
                     if isinstance(fallback_original_data, dict) and endpoint in fallback_original_data:
                         original_payload[endpoint] = fallback_original_data.get(endpoint) or []
+                        fallback_message = 'Snapshot local utilisé.'
                     else:
                         original_payload[endpoint] = []
+                        fallback_message = 'Aucun snapshot local disponible; référence vide.'
+                    errors.append(f"{endpoint}: {exc}\n{fallback_message}")
 
             if errors and raise_on_error:
                 raise RuntimeError(
@@ -1128,7 +1147,11 @@ class MrvTeraka:
             if self.is_empty_filter(filters):
                 original_data = []
             else:
-                original_data = self.postgrest.select(endpoint, filters=filters)
+                original_data = self.postgrest.select(
+                    endpoint, filters=filters,
+                    page_size=min(CONFIG.page_size, CONFIG.reference_page_size),
+                    show_error_ui=False,
+                )
             return original_data, []
         except Exception as exc:
             if raise_on_error:
@@ -3399,6 +3422,7 @@ class MrvTeraka:
                 else:
                     self.current_data_mapping = self.get_mapping_for_endpoint(endpoint)
 
+            collected_data = self.normalize_validation_columns(collected_data, self.current_data_mapping)
             self.current_collected_data = collected_data
 
             original_data = provided_original_data if provided_original_data is not None else []
@@ -3430,13 +3454,15 @@ class MrvTeraka:
                         visible_errors += f"\n... et {len(reference_errors) - 5} autre(s)."
                     warning = (
                         "La référence BDD actuelle n'a pas pu être rechargée pour certaines tables. "
-                        "Le plugin utilise le dernier snapshot disponible pour ces tables:\n"
+                        "Le plugin utilise les snapshots disponibles; les références sans snapshot restent vides:\n"
                         f"{visible_errors}"
                     )
                     if self.dockwidget and hasattr(self.dockwidget, 'merginResultsTextEdit'):
                         self.dockwidget.merginResultsTextEdit.append(f"⚠️ {warning}")
                     self.show_warning(self.tr(u'Référence BDD partielle'), warning)
 
+            original_data = self.normalize_validation_columns(original_data, self.current_data_mapping)
+            self.current_original_data = original_data
             if self.current_project_id:
                 self.mergin_manager.import_collected_data(self.current_project_id, collected_data)
 

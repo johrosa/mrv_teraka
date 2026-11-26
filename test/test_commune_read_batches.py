@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from test_connection_session import client_module
+from plugin_config import PluginConfig
 
 
 class CommuneReadBatchTests(unittest.TestCase):
@@ -73,16 +74,27 @@ class CommuneReadBatchTests(unittest.TestCase):
         with patch.object(self.client, '_make_request', return_value=[]) as request:
             self.client.select('commune', filters=filters)
         request.assert_called_once()
-        self.assertEqual(request.call_args.kwargs['params']['c_com'], filters['c_com'])
+        self.assertEqual(request.call_args.kwargs['params']['c_com'], 'in.("code,with,commas")')
 
     def test_read_failure_is_propagated_without_returning_partial_data(self):
         filters = {'c_com': 'in.({})'.format(','.join(map(str, range(2000))))}
         error = client_module.PostgRESTError(502, 'Bad Gateway', '', 'GET', 'commune', 'upstream unavailable')
-        with patch.object(self.client, '_make_request', side_effect=[[{'id': 1}], error]) as request:
+        calls = 0
+
+        def read(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return [{'id': 1}]
+            raise error
+
+        with patch.object(client_module, 'CONFIG', PluginConfig(read_retries=2)), \
+                patch.object(client_module.time, 'sleep'), \
+                patch.object(self.client, '_make_request', side_effect=read) as request:
             with self.assertRaises(client_module.PostgRESTError) as raised:
                 self.client.select('commune', filters=filters)
         self.assertIs(raised.exception, error)
-        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_count, 4)
 
 
 if __name__ == '__main__':

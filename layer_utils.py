@@ -70,11 +70,10 @@ def _detect_geom_type(geom_obj):
         return "Point"
 
     g_type = geom_obj.get('type', 'Point')
-    if 'Polygon' in g_type:
-        return "Polygon"
-    if 'Line' in g_type:
-        return "LineString"
-    return "Point"
+    return g_type if g_type in {
+        'Point', 'MultiPoint', 'LineString', 'MultiLineString',
+        'Polygon', 'MultiPolygon', 'GeometryCollection',
+    } else 'Point'
 
 def create_vector_layer(data, layer_name, geom_field='geom', default_crs='EPSG:4326'):
     """
@@ -106,7 +105,9 @@ def create_vector_layer(data, layer_name, geom_field='geom', default_crs='EPSG:4
 
     is_spatial = False
     if actual_geom_key:
-        geom_val = _extract_geometry(sample.get(actual_geom_key))
+        # Une première ligne NULL ne rend pas toute la table non spatiale.
+        geom_val = next((geom for item in items
+                         if (geom := _extract_geometry(item.get(actual_geom_key)))), None)
         if geom_val:
             crs = _detect_crs(geom_val, default_crs)
             geom_type = _detect_geom_type(geom_val)
@@ -115,7 +116,7 @@ def create_vector_layer(data, layer_name, geom_field='geom', default_crs='EPSG:4
     if is_spatial:
         uri = f"{geom_type}?crs={crs}"
     else:
-        uri = "NoGeometry"
+        uri = "None"
     layer = QgsVectorLayer(uri, layer_name, "memory")
     if not layer.isValid():
         return None

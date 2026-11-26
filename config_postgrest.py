@@ -13,6 +13,45 @@ DEFAULT_GEOM_FIELD = None
 DEFAULT_PK_FIELD = 'id'
 
 
+def normalize_api_columns(row, columns, drop_unknown=False):
+    """Utiliser les noms exacts du schéma sans perdre une valeur par collision de casse."""
+    if not isinstance(row, dict):
+        return row
+    columns = list(dict.fromkeys(str(column) for column in (columns or [])))
+    if not columns:
+        return dict(row)
+    exact_columns = set(columns)
+    candidates = {}
+    for column in columns:
+        candidates.setdefault(column.lower(), []).append(column)
+    prepared, sources = {}, {}
+    for key, value in row.items():
+        matches = candidates.get(str(key).lower(), [])
+        if key in exact_columns:
+            target = key
+        elif len(matches) == 1:
+            target = matches[0]
+        elif len(matches) > 1:
+            raise ValueError(f"Colonne ambiguë : {key}; préciser le nom exact dans le mapping.")
+        elif drop_unknown:
+            continue
+        else:
+            target = key
+        if target in prepared and prepared[target] != value:
+            old_empty = prepared[target] is None or (isinstance(prepared[target], str) and not prepared[target].strip())
+            new_empty = value is None or (isinstance(value, str) and not value.strip())
+            if new_empty:
+                continue
+            if not old_empty:
+                raise ValueError(
+                    f"Les champs {sources[target]} et {key} fournissent des valeurs différentes "
+                    f"pour la colonne {target}. Corriger le mapping ou les données avant publication."
+                )
+        prepared[target] = value
+        sources[target] = key
+    return prepared
+
+
 def normalize_layer_name_to_endpoint(layer_name: str) -> str:
     """Normalise un nom de couche QGIS en endpoint compatible PostgREST."""
     value = layer_name.strip().lower()

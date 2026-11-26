@@ -71,6 +71,13 @@ git clone https://github.com/iTeraka/mrv_teraka.git
 ✓ Actions: Fusion auto, Révision, Rapport
 ```
 
+Lors de la validation, un champ terrain absent ou vide conserve par défaut la
+valeur de la base pour le même enregistrement. Ce choix s'applique à toutes les
+tables avant les contrôles métier, y compris aux lignes non affichées. Les
+valeurs `0` et `false` restent des valeurs terrain valides. L'onglet Comparaison
+présélectionne « Base » pour les champs complétés; les choix manuels restent
+modifiables et sont conservés lorsque vous changez d'enregistrement.
+
 ### 🧠 Moteur de Règles Métier (BusinessRulesEngine)
 Le plugin intègre désormais un moteur de validation automatisé basé sur des expressions QGIS.
 
@@ -258,9 +265,12 @@ les journaux Python. Si le fichier est absent ou illisible, les défauts sont ut
 
 | Section | Paramètre | Défaut | Rôle |
 |---------|-----------|--------|------|
-| `migration` | `batch_size` | 1000 | Nombre maximal d'entités par requête de migration |
+| `migration` | `batch_size` | 500 | Nombre maximal d'entités par requête de migration ou de fusion Mergin |
 | `migration` | `repeated_error_limit` | 10 | Seuil de requêtes rejetées avec la même erreur avant de limiter le diagnostic |
-| `postgrest` | `page_size` | 5000 | Nombre d'enregistrements demandés par page |
+| `postgrest` | `page_size` | 500 | Nombre d'enregistrements demandés par page |
+| `postgrest` | `reference_page_size` | 100 | Taille maximale des pages de référence BDD avant validation, plafonnée par `page_size` |
+| `postgrest` | `read_retries` | 3 | Reprises supplémentaires par page de lecture en HTTP 502/503 ou connexion interrompue |
+| `postgrest` | `read_retry_delay` | 1 | Attente initiale entre reprises, en secondes; double jusqu'à un plafond de 5 secondes |
 | `postgrest` | `request_timeout` | 20 | Délai des requêtes API, en secondes |
 | `postgrest` | `connection_timeout` | 5 | Délai de vérification de connexion, en secondes |
 | `postgrest` | `auth_timeout` | 15 | Délai d'authentification, en secondes |
@@ -271,6 +281,36 @@ par requête. Les lots sont envoyés successivement; en cas d'erreur de données
 ils peuvent être divisés en lots plus petits pour isoler les lignes en échec.
 Les appels Python peuvent toujours préciser `page_size` ou `timeout` explicitement.
 Les correspondances couches/tables restent définies dans `layer_table_mapping.json`.
+Les noms des champs sont alignés sur la casse exacte des colonnes du mapping
+avant validation et publication (`Date_statut` devient `date_statut` si le schéma
+déclare cette dernière). Deux variantes contenant des valeurs différentes sont
+signalées pour correction au lieu d'écraser silencieusement l'une des valeurs.
+Les erreurs globales de colonne/schéma, de droits ou de passerelle arrêtent la
+publication de la table sans isolation ligne par ligne. Seules les erreurs SQL
+de valeurs ou de contraintes sont isolées par découpage; le seuil de diagnostic
+compte les requêtes rejetées. Un résultat d'écriture incertain n'est pas rejoué.
+
+Toutes les lectures de tables, y compris `select_with_ui`, utilisent la pagination.
+Sans filtre géographique sélectionné, toutes les lignes des tables choisies sont
+chargées par pages. Si une table ne possède aucune colonne compatible avec les
+filtres sélectionnés, elle est également chargée intégralement. L'option « Tous
+les districts » n'applique aucun filtre. Un filtre applicable sans correspondance
+renvoie un résultat vide.
+En cas de timeout réseau, HTTP 504 ou annulation SQL pour dépassement de délai,
+la lecture reprend au même offset avec une page divisée par deux, jusqu'à une
+ligne. Une erreur persistante reste signalée sans charger de données partielles.
+Les erreurs HTTP 502/503 et interruptions de connexion donnent lieu à des reprises
+limitées au même offset, avec attente progressive et pages réduites. Chaque page
+réussie remet le compteur de reprises à zéro. Les écritures ne sont pas rejouées
+par ce mécanisme. La référence BDD avant validation utilise des pages plus petites
+et ne retombe sur le snapshot disponible qu'après l'échec définitif de la lecture.
+Un HTTP 502 persistant nécessite de vérifier les journaux des services en amont;
+réduire les pages ne corrige pas un service arrêté ou un mauvais routage Nginx.
+Les longues listes `IN` positives (codes commune, UUID, texte) sont réparties entre
+plusieurs URL courtes pour les chargements complets sans tri ni agrégation.
+Les requêtes avec tri, limite ou offset global, les agrégations et les expressions
+`OR`/`NOT IN` conservent leur sémantique et ne sont pas découpées par filtre.
+Augmenter `request_timeout` ne change pas le délai configuré sur Nginx.
 
 Les migrations vers `commune` et `communes` utilisent le code unique `c_com`
 pour mettre à jour les communes existantes. Les ID locaux sont exclus de l'envoi

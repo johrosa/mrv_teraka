@@ -6,6 +6,8 @@ Compatible avec PostgREST pur et PostgREST via Django
 """
 
 import json
+import logging
+import time
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -15,6 +17,9 @@ import re
 import requests
 
 from .plugin_config import CONFIG
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class PostgRESTMode(Enum):
@@ -52,6 +57,14 @@ class PostgRESTError(RuntimeError):
         )
         self.details = self.error_json.get('details')
         self.hint = self.error_json.get('hint')
+        if (not self.error_json and status_code in {502, 503, 504}
+                and re.search(r'<(?:!DOCTYPE|html|head|body)', error_body, re.IGNORECASE)):
+            self.message = {
+                502: "La passerelle HTTP n'a pas reçu de réponse valide du service en amont.",
+                503: "Le service en amont est temporairement indisponible.",
+                504: "Le délai de réponse du service en amont est dépassé.",
+            }[status_code]
+            self.hint = "Si l'erreur persiste, consulter les journaux Nginx, Django et PostgREST."
         super().__init__(self._build_message())
 
     def _build_message(self) -> str:
@@ -361,8 +374,27 @@ class PostgREST:
 
         return parsed_body
 
-    def _split_commune_read_filters(self, table, select, filters, page_size):
-        """Borner les URL des lectures par liste de codes commune numériques."""
+    @staticmethod
+    def _membership_values(column, value):
+        """Lire uniquement un IN positif simple, sans modifier les expressions OR/NOT."""
+        if not isinstance(value, str) or not value.startswith('in.(') or not value.endswith(')'):
+            return None
+        body = value[4:-1]
+        token = r'(?:"(?:[^"\\]|\\.)*"|[^,()"\\\s]+)'
+        if not re.fullmatch(r'\s*' + token + r'(?:\s*,\s*' + token + r')*\s*', body):
+            return None
+        values = re.findall(token, body)
+        if column == 'c_com' and all(re.fullmatch(r'-?\d+', item) for item in values):
+            values = [str(int(item)) for item in values]
+        # Les versions citée et non citée d'une même valeur sont équivalentes.
+        unique = {}
+        for item in values:
+            key = re.sub(r'\\(.)', r'\1', item[1:-1]) if item.startswith('"') else item
+            unique.setdefault(key, item)
+        return list(unique.values())
+
+    def _split_read_filters(self, table, select, filters, page_size):
+        """Borner les URL des lectures par listes IN disjointes (codes, UUID, texte)."""
         def request_length(candidate):
             # Réserver la place nécessaire aux offsets des pages suivantes.
             params = {'select': select, **candidate, 'limit': str(page_size), 'offset': str(2**63 - 1)}
@@ -370,23 +402,48 @@ class PostgREST:
 
         if request_length(filters) <= self.MAX_READ_URL_LENGTH:
             return [filters]
-        value = filters.get('c_com', '')
-        if not isinstance(value, str) or not re.fullmatch(r'in\.\(\s*-?\d+(?:\s*,\s*-?\d+)*\s*\)', value):
-            return [filters]
+        candidate = dict(filters)
+        for column, value in filters.items():
+            values = self._membership_values(column, value)
+            if values:
+                candidate[column] = 'in.({})'.format(','.join(values))
 
-        # Une valeur répétée dans IN ne doit pas faire relire la même commune.
-        codes = list(dict.fromkeys(str(int(code.strip())) for code in value[4:-1].split(',')))
+        def partition(group):
+            if request_length(group) > self.MAX_READ_URL_LENGTH:
+                choices = [(column, self._membership_values(column, value))
+                           for column, value in group.items()]
+                choices = [(column, values) for column, values in choices if values and len(values) > 1]
+                if choices:
+                    column, values = max(choices, key=lambda pair: len(group[pair[0]]))
+                    midpoint = len(values) // 2
+                    for part in (values[:midpoint], values[midpoint:]):
+                        yield from partition(dict(group, **{column: 'in.({})'.format(','.join(part))}))
+                    return
+            yield group
 
-        def partition(values):
-            candidate = dict(filters, c_com='in.({})'.format(','.join(values)))
-            if len(values) > 1 and request_length(candidate) > self.MAX_READ_URL_LENGTH:
-                midpoint = len(values) // 2
-                yield from partition(values[:midpoint])
-                yield from partition(values[midpoint:])
-            else:
-                yield candidate
+        return list(partition(candidate))
 
-        return list(partition(codes))
+    @staticmethod
+    def _is_read_timeout(exc):
+        """Seules les lectures peuvent être rejouées après un résultat réseau incertain."""
+        if isinstance(exc, PostgRESTError):
+            return exc.status_code == 504 or exc.code == '57014'
+        while exc is not None:
+            if isinstance(exc, requests.Timeout):
+                return True
+            exc = exc.__cause__
+        return False
+
+    @staticmethod
+    def _is_transient_read_error(exc):
+        """Identifier une interruption de passerelle/connexion, sans rejouer les écritures."""
+        if isinstance(exc, PostgRESTError):
+            return exc.status_code in {502, 503}
+        while exc is not None:
+            if isinstance(exc, requests.ConnectionError):
+                return True
+            exc = exc.__cause__
+        return False
 
     def select(
         self,
@@ -421,6 +478,8 @@ class PostgREST:
             page_size = CONFIG.page_size
         if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size <= 0:
             raise ValueError('page_size doit être un entier strictement positif')
+        if limit is not None and limit <= 0:
+            return []
 
         # Les chargements de couches lisent tous les résultats sans tri global.
         # Des listes IN disjointes conservent ce résultat, avec pagination pour
@@ -429,7 +488,7 @@ class PostgREST:
         if (filters and not order and 'order' not in filters and auto_paginate
                 and limit is None and not offset
                 and not re.search(r'\b(?:count|sum|avg|min|max)\s*\(', select)):
-            filter_groups = self._split_commune_read_filters(table, select, filters, page_size)
+            filter_groups = self._split_read_filters(table, select, filters, page_size)
             if len(filter_groups) > 1:
                 all_data = []
                 for filter_group in filter_groups:
@@ -443,6 +502,7 @@ class PostgREST:
         all_data = []
         current_offset = offset or 0
         remaining_limit = limit
+        read_retries = 0
         
         while True:
             params = {'select': select}
@@ -459,7 +519,31 @@ class PostgREST:
             params['limit'] = str(current_limit)
             params['offset'] = str(current_offset)
 
-            result = self._make_request('GET', table, params=params, show_error_ui=show_error_ui)
+            try:
+                # Ne pas ouvrir le viewer pour une page qui pourra être réduite.
+                result = self._make_request('GET', table, params=params, show_error_ui=False)
+            except Exception as exc:
+                if auto_paginate and current_limit > 1 and self._is_read_timeout(exc):
+                    page_size = max(1, current_limit // 2)
+                    LOGGER.warning('Lecture %s, offset %s : timeout, page réduite à %s ligne(s).',
+                                   table, current_offset, page_size)
+                    continue  # Même offset : aucune ligne n'a encore été reçue.
+                if self._is_transient_read_error(exc) and read_retries < CONFIG.read_retries:
+                    read_retries += 1
+                    if auto_paginate:
+                        page_size = max(1, current_limit // 2)
+                    delay = min(CONFIG.read_retry_delay * (2 ** min(read_retries - 1, 3)), 5)
+                    LOGGER.warning(
+                        'Lecture %s, offset %s : reprise %s/%s dans %ss, page de %s ligne(s) (%s).',
+                        table, current_offset, read_retries, CONFIG.read_retries, delay, page_size,
+                        getattr(exc, 'status_code', type(exc).__name__),
+                    )
+                    time.sleep(delay)
+                    continue
+                if show_error_ui and isinstance(exc, PostgRESTError):
+                    self._show_django_error(exc, exc.url, exc.error_body, method='GET')
+                raise
+            read_retries = 0
             page_data = result if isinstance(result, list) else [result] if result else []
 
             if not page_data:
@@ -560,7 +644,7 @@ class PostgREST:
         """
         return self._make_request('PATCH', table, params=filters, data=data, show_error_ui=True)
     
-    def delete(self, table: str, filters: Dict[str, str]):
+    def delete(self, table: str, filters: Dict[str, str], show_error_ui: bool = True):
         """
         Supprime des enregistrements
         
@@ -571,7 +655,7 @@ class PostgREST:
         Returns:
             Réponse du serveur
         """
-        return self._make_request('DELETE', table, params=filters, show_error_ui=True)
+        return self._make_request('DELETE', table, params=filters, show_error_ui=show_error_ui)
     
     def call_rpc(
         self,
@@ -637,25 +721,8 @@ class PostgREST:
         Returns:
             Liste des enregistrements
         """
-        params = {'select': select}
-
-        if filters:
-            params.update(filters)
-
-        if order:
-            params['order'] = order
-
-        if limit:
-            params['limit'] = str(limit)
-
-        if offset:
-            params['offset'] = str(offset)
-
-        try:
-            result = self._make_request('GET', table, params=params, show_error_ui=True)
-            return result if isinstance(result, list) else [result] if result else []
-        except RuntimeError as e:
-            raise
+        return self.select(table, select=select, filters=filters, order=order,
+                           limit=limit, offset=offset, show_error_ui=True)
 
     def insert_with_ui(self, table: str, data: Dict[str, Any] | List[Dict[str, Any]]):
         """
@@ -668,11 +735,7 @@ class PostgREST:
         Returns:
             Données insérées
         """
-        payload = data if isinstance(data, list) else [data]
-        try:
-            return self._make_request('POST', table, data=payload, show_error_ui=True)
-        except RuntimeError as e:
-            raise
+        return self.insert(table, data, show_error_ui=True)
 
     def update_with_ui(
         self,
