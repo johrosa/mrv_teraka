@@ -1,6 +1,7 @@
 """Régression Date_statut et arrêt des erreurs globales sans publication réelle."""
 
 import ast
+import re
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -12,24 +13,44 @@ import mergin_workflow_manager as workflow
 from test_connection_session import client_module
 
 
-def plugin_methods(dialog_type=None):
+def plugin_methods(dialog_type=None, *, normalize_defaults=False):
     source = Path(__file__).resolve().parents[1] / 'mrv_teraka.py'
     tree = ast.parse(source.read_text(encoding='utf-8'))
     plugin = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'MrvTeraka')
     names = {'prepare_rows_for_mapping', 'normalize_validation_columns', 'load_collected_data'}
+    if normalize_defaults:
+        names.update({'normalize_backend_defaults', 'normalize_uuid_value', 'is_uuid_column', 'mapping_columns'})
     plugin.body = [node for node in plugin.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    namespace = {'normalize_api_columns': normalize_api_columns, 'is_geojson': lambda data: False,
+    namespace = {'re': re, 'normalize_api_columns': normalize_api_columns, 'is_geojson': lambda data: False,
                  'DataValidationDialog': dialog_type}
     exec(compile(ast.Module(body=[plugin], type_ignores=[]), str(source), 'exec'), namespace)
     instance = namespace['MrvTeraka']()
     instance.current_user_uuid = lambda: None
-    instance.normalize_backend_defaults = lambda row, mapping, **kwargs: row
+    if not normalize_defaults:
+        instance.normalize_backend_defaults = lambda row, mapping, **kwargs: row
     return instance
 
 
 class ApiWriteMappingTests(unittest.TestCase):
     mapping = {'endpoint': 'bosquet_gps', 'pk_field': 'uuid_bosquet_gps',
                'columns': ['id', 'uuid_bosquet_gps', 'date_statut', 'nom']}
+
+    def test_verifier_defaults_follow_the_member_schema(self):
+        plugin = plugin_methods(normalize_defaults=True)
+        user_uuid = '10000000-0000-4000-8000-000000000001'
+        verifier = '20000000-0000-4000-8000-000000000002'
+        legacy_verifier = '30000000-0000-4000-8000-000000000003'
+        for row, columns, expected in (
+            ({}, ['uuid_verificateur'], {'uuid_verificateur': user_uuid}),
+            ({'uuid_verificateur': verifier, 'uuid_verficateur': None},
+             ['uuid_verificateur', 'uuid_verficateur'],
+             {'uuid_verificateur': verifier, 'uuid_verficateur': verifier}),
+            ({'uuid_verficateur': legacy_verifier}, ['uuid_verificateur', 'uuid_verficateur'],
+             {'uuid_verificateur': user_uuid, 'uuid_verficateur': legacy_verifier}),
+            ({}, ['uuid_verficateur'], {'uuid_verficateur': user_uuid}),
+        ):
+            with self.subTest(row=row, columns=columns):
+                self.assertEqual(plugin.normalize_backend_defaults(row, {'columns': columns}, user_uuid), expected)
 
     def test_preparation_sends_exact_schema_column_and_keeps_date_value(self):
         plugin = plugin_methods()

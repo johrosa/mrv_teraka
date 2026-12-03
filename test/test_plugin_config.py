@@ -149,6 +149,23 @@ class PluginConfigTests(unittest.TestCase):
                 }])
         self.assertEqual([row['id'] for row in rows], [112, 112])
 
+    def test_member_migration_reports_missing_commune_before_sending_batches(self):
+        plugin = migration_methods(PluginConfig(migration_batch_size=1))
+        task = Mock()
+        task.isCanceled.return_value = False
+        client = Mock()
+        rows = [
+            {'uuid_membre': 'valid', 'c_com': 515301},
+            {'uuid_membre': 'null', 'c_com': None},
+            {'uuid_membre': 'missing'},
+            {'uuid_membre': 'blank', 'c_com': '  '},
+        ]
+        result = plugin._do_migration_task(task, [('Membres', 'membre', 'uuid_membre', rows)], client)
+        client.insert.assert_not_called()
+        self.assertEqual(result['errors_count'], len(rows))
+        self.assertIn('c_com) absent pour 3 ligne(s)', '\n'.join(result['results']))
+        self.assertIn('2, 3, 4', '\n'.join(result['results']))
+
     def test_pg_infos_uuid_is_not_inferred_from_a_foreign_key_on_another_table(self):
         mapping = normalize_layer_mapping('PG membership', {
             'endpoint': 'pg_membres', 'columns': ['id', 'uuid_pg', 'uuid_membre'],

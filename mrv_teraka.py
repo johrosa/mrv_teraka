@@ -947,6 +947,12 @@ class MrvTeraka:
         if 'uuid_validateur' in columns and user_uuid and not prepared.get('uuid_validateur'):
             prepared['uuid_validateur'] = user_uuid
 
+        # Certaines bases exposent encore la colonne mal orthographiée.
+        if 'uuid_verficateur' in columns and not prepared.get('uuid_verficateur'):
+            verifier_uuid = prepared.get('uuid_verificateur') or user_uuid
+            if verifier_uuid:
+                prepared['uuid_verficateur'] = verifier_uuid
+
         return prepared
 
     def field_index_by_name(self, layer, field_name):
@@ -2847,6 +2853,19 @@ class MrvTeraka:
         prepared = MrvTeraka._prepare_api_write_rows(rows, conflict_field)
         MrvTeraka._validate_migration_conflict_keys(prepared, conflict_field)
         endpoint_name = str(endpoint).strip('/').split('/')[-1].lower()
+        if endpoint_name == 'membre':
+            missing_commune = [
+                index for index, row in enumerate(prepared, start=1)
+                if isinstance(row, dict)
+                and (row.get('c_com') is None or str(row['c_com']).strip() == '')
+            ]
+            if missing_commune:
+                examples = ', '.join(map(str, missing_commune[:5]))
+                raise ValueError(
+                    f"Code commune (c_com) absent pour {len(missing_commune)} ligne(s) "
+                    f"de membre (premières lignes : {examples}). "
+                    "Vérifier le mapping et renseigner la commune dans la couche QGIS."
+                )
         if endpoint_name in {'commune', 'communes'} and conflict_field == 'c_com':
             # Garder également les UUID des communes déjà présentes. Les nouvelles
             # communes conservent leur UUID local, nécessaire à leur insertion.
