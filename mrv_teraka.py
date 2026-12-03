@@ -21,7 +21,7 @@ from .layer_utils import is_geojson, create_vector_layer, create_vector_layer_fa
 from .utils import Utils
 
 from .postgrest_client import PostgREST, PostgRESTAuthenticator, PostgRESTMode, PostgRESTError
-from .config_postgrest import load_layer_mapping, normalize_api_columns
+from .config_postgrest import load_layer_mapping, normalize_api_columns, _infer_pk_from_columns
 from .plugin_config import CONFIG
 from .auth_dialog import AuthDialog
 from .token_manager import TokenManager
@@ -862,15 +862,9 @@ class MrvTeraka:
         if endpoint in {'commune', 'communes'} and 'c_com' in columns:
             return 'c_com'
 
-        candidates = []
-        if endpoint:
-            candidates.append(f'uuid_{endpoint}')
-            if endpoint.endswith('s'):
-                candidates.append(f'uuid_{endpoint[:-1]}')
-
-        for candidate in candidates:
-            if candidate in columns:
-                return candidate
+        uuid_field = _infer_pk_from_columns(endpoint, list(columns))
+        if uuid_field != 'id':
+            return uuid_field
 
         return pk_field
 
@@ -2791,12 +2785,6 @@ class MrvTeraka:
         return f"{layer_name} -> {endpoint} [Paquet {start_idx + 1}-{end_idx}]\n{str(exc)}"
 
     @staticmethod
-    def _is_probably_row_level_postgrest_error(exc):
-        if not isinstance(exc, PostgRESTError):
-            return False
-        return str(exc.code or '') in {'23503', '23505', '23502', '22P02', '22007', '22008', '22003', '23514'}
-
-    @staticmethod
     def _migration_error_signature(exc):
         text = str(exc)
         for prefix in ('Details:', 'Détails:'):
@@ -2878,8 +2866,9 @@ class MrvTeraka:
     @staticmethod
     def _insert_rows_with_diagnostics(
         postgrest_client, endpoint, rows, conflict_field, layer_name, start_idx, results,
-        min_diagnostic_batch_size=100, error_state=None, repeated_error_limit=None
+        error_state=None, repeated_error_limit=None
     ):
+        """Publier un lot atomique sans rejouer un sous-ensemble après rejet."""
         if repeated_error_limit is None:
             repeated_error_limit = CONFIG.migration_repeated_error_limit
         if not rows:
@@ -2898,14 +2887,15 @@ class MrvTeraka:
             results.append(f"✅ {layer_name} -> {endpoint}: batch de {len(rows)} ligne(s) publié.")
             return len(rows), 0
         except Exception as exc:
-            if not isinstance(exc, PostgRESTError):
+            if (not isinstance(exc, PostgRESTError)
+                    or (exc.status_code >= 500 and not exc.code)):
                 # Après un timeout, le serveur peut avoir validé l'écriture.
                 # Ne pas découper/rejouer automatiquement un résultat inconnu.
                 error_state['_unconfirmed_rows'] = error_state.get('_unconfirmed_rows', 0) + len(rows)
                 results.append(
                     f"⚠️ {layer_name} -> {endpoint} [Paquet {start_idx + 1}-{start_idx + len(rows)}]: "
                     f"résultat non confirmé pour {len(rows)} ligne(s).\n{exc}\n"
-                    "Le serveur peut avoir appliqué la requête; vérifier la connexion et relancer la migration par upsert."
+                    "Le serveur peut avoir appliqué la requête; vérifier son état avant de relancer."
                 )
                 return 0, len(rows)
 
@@ -2921,50 +2911,19 @@ class MrvTeraka:
                 )
                 return 0, len(rows)
 
-            if len(rows) == 1 or not MrvTeraka._is_probably_row_level_postgrest_error(exc):
-                error_state[signature] = error_state.get(signature, 0) + 1
-                error_msg = MrvTeraka._format_postgrest_error(
-                    exc, layer_name, endpoint, start_idx, start_idx + len(rows), rows
-                )
-                results.append(f"❌ {error_msg}")
-                return 0, len(rows)
-
-            midpoint = len(rows) // 2
+            error_state[signature] = error_state.get(signature, 0) + 1
+            error_msg = MrvTeraka._format_postgrest_error(
+                exc, layer_name, endpoint, start_idx, start_idx + len(rows), rows
+            )
             results.append(
-                f"🔎 {layer_name} -> {endpoint}: batch de {len(rows)} ligne(s) en erreur, "
-                f"découpage en {midpoint} + {len(rows) - midpoint}."
+                f"❌ Lot entier rejeté ({len(rows)} ligne(s)), sans reprise partielle.\n{error_msg}"
             )
-            left_ok, left_errors = MrvTeraka._insert_rows_with_diagnostics(
-                postgrest_client,
-                endpoint,
-                rows[:midpoint],
-                conflict_field,
-                layer_name,
-                start_idx,
-                results,
-                min_diagnostic_batch_size,
-                error_state,
-                repeated_error_limit,
-            )
-            right_ok, right_errors = MrvTeraka._insert_rows_with_diagnostics(
-                postgrest_client,
-                endpoint,
-                rows[midpoint:],
-                conflict_field,
-                layer_name,
-                start_idx + midpoint,
-                results,
-                min_diagnostic_batch_size,
-                error_state,
-                repeated_error_limit,
-            )
-            return left_ok + right_ok, left_errors + right_errors
+            return 0, len(rows)
 
     @staticmethod
     def _do_migration_task(task, migration_data, postgrest_client):
         results, errors_count = [], 0
         chunk_size = CONFIG.migration_batch_size
-        MIN_DIAGNOSTIC_BATCH_SIZE = 100
         repeated_error_limit = CONFIG.migration_repeated_error_limit
         for i, (layer_name, endpoint, conflict_field, data) in enumerate(migration_data):
             if task.isCanceled():
@@ -3001,9 +2960,8 @@ class MrvTeraka:
                     layer_name,
                     start_idx,
                     results,
-                    MIN_DIAGNOSTIC_BATCH_SIZE,
-                    error_state,
-                    repeated_error_limit,
+                    error_state=error_state,
+                    repeated_error_limit=repeated_error_limit,
                 )
                 migrated_count += inserted
                 layer_errors += row_errors

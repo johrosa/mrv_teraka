@@ -288,11 +288,8 @@ class MerginWorkflowManager:
 class MerginDataMerger:
     """Gère la fusion des données collectées avec la base de données"""
 
-    REPEATED_ERROR_LIMIT = 10
-
     def __init__(self, postgrest_client):
         self.postgrest = postgrest_client
-        self.REPEATED_ERROR_LIMIT = CONFIG.migration_repeated_error_limit
 
     @staticmethod
     def _chunks(items, size):
@@ -316,22 +313,14 @@ class MerginDataMerger:
                 continue
 
             prepared = dict(row)
-            # Ne pas envoyer id=null à PostgREST: PostgreSQL ne déclenche pas
-            # la valeur par défaut si la colonne est explicitement fournie à NULL.
-            if prepared.get('id') in (None, '') and conflict_field != 'id':
+            # L'ID local ne doit ni remplacer ni concurrencer l'ID serveur
+            # lorsque la fusion identifie les lignes par une clé métier.
+            conflict_columns = {column.strip() for column in conflict_field.split(',')}
+            if ((conflict_field and 'id' not in conflict_columns)
+                    or (not conflict_field and prepared.get('id') in (None, ''))):
                 prepared.pop('id', None)
             prepared_rows.append(prepared)
         return prepared_rows
-
-    @staticmethod
-    def _row_identifier(row, pk_field='id'):
-        if not isinstance(row, dict):
-            return "ligne inconnue"
-        for key in (pk_field, 'id', 'uuid_arbre_gps', 'uuid_bosquet_gps', 'uuid_pg_gps', 'uuid_pg', 'uuid_membre'):
-            value = row.get(key)
-            if value not in (None, ""):
-                return f"{key}={value}"
-        return "ligne sans identifiant"
 
     @staticmethod
     def _error_signature(exc):
@@ -344,27 +333,6 @@ class MerginDataMerger:
         text = re.sub(r'\s+', ' ', text).strip()
         return text[:500]
 
-    def _record_repeated_error(self, results, table, rows, pk_field, exc, error_state):
-        signature = self._error_signature(exc)
-        count = error_state.get(signature, 0)
-        sample = self._row_identifier(rows[0], pk_field) if rows else "ligne inconnue"
-        message = (
-            f"{table}: isolation arrêtée pour {len(rows)} ligne(s), "
-            f"même erreur dans {count} requêtes rejetées. Exemple {sample}."
-        )
-        results.setdefault('steps', []).append(message)
-        results['actions'].append({
-            'type': 'error',
-            'table': table,
-            'row': sample,
-            'count': len(rows),
-            'signature': signature,
-            'msg': (
-                f"{len(rows)} ligne(s) non publiées: même erreur répétée "
-                f"({count} requêtes rejetées). Exemple {sample}: {str(exc)}"
-            )
-        })
-
     def _skip_after_fatal_error(self, table, rows, results, error_state):
         exc = error_state.get('_fatal_error')
         if exc is None:
@@ -374,8 +342,8 @@ class MerginDataMerger:
         results['actions'].append({'type': 'error', 'table': table, 'count': len(rows), 'msg': message})
         return True
 
-    def _should_split_write_error(self, table, rows, results, pk_field, exc, error_state, attempted):
-        """Isoler uniquement les erreurs SQL liées aux valeurs d'une ligne."""
+    def _record_write_error(self, table, rows, results, exc, error_state, attempted):
+        """Conserver le rejet du lot entier, sans nouvelle écriture partielle."""
         signature = self._error_signature(exc)
         if attempted:
             error_state[signature] = error_state.get(signature, 0) + 1
@@ -398,19 +366,12 @@ class MerginDataMerger:
                 'unconfirmed': unconfirmed, 'signature': signature, 'msg': message,
             })
             return False
-        if len(rows) > 1 and error_state[signature] >= self.REPEATED_ERROR_LIMIT:
-            self._record_repeated_error(results, table, rows, pk_field, exc, error_state)
-            return False
-        if len(rows) == 1:
-            row = rows[0]
-            message = f"{table}: ligne ignorée ({self._row_identifier(row, pk_field)}): {exc}"
-            results.setdefault('steps', []).append(message)
-            results['actions'].append({
-                'type': 'error', 'table': table, 'id': row.get(pk_field),
-                'count': 1, 'signature': signature, 'msg': message,
-            })
-            return False
-        return True
+        message = f"{table}: lot entier rejeté ({len(rows)} ligne(s)), sans reprise partielle. {exc}"
+        results.setdefault('steps', []).append(message)
+        results['actions'].append({
+            'type': 'error', 'table': table, 'count': len(rows),
+            'unconfirmed': False, 'signature': signature, 'msg': message,
+        })
 
     def _insert_with_fallback(self, table, rows, results, action_type, pk_field='id', upsert=False, error_state=None):
         if not rows:
@@ -438,15 +399,7 @@ class MerginDataMerger:
             )
             return
         except Exception as exc:
-            if not self._should_split_write_error(table, rows, results, pk_field, exc, error_state, attempted):
-                return
-
-            midpoint = len(rows) // 2
-            results.setdefault('steps', []).append(
-                f"{table}: batch de {len(rows)} ligne(s) en erreur, découpage en {midpoint} + {len(rows) - midpoint}."
-            )
-            self._insert_with_fallback(table, rows[:midpoint], results, action_type, pk_field, upsert, error_state)
-            self._insert_with_fallback(table, rows[midpoint:], results, action_type, pk_field, upsert, error_state)
+            self._record_write_error(table, rows, results, exc, error_state, attempted)
 
     def _delete_with_fallback(self, table, ids, results, pk_field='id', error_state=None):
         ids = [d_id for d_id in ids if d_id is not None]
@@ -468,15 +421,7 @@ class MerginDataMerger:
             results.setdefault('steps', []).append(f"{table}: {len(ids)} suppression(s) en batch.")
             return
         except Exception as exc:
-            if not self._should_split_write_error(table, rows, results, pk_field, exc, error_state, attempted):
-                return
-
-            midpoint = len(ids) // 2
-            results.setdefault('steps', []).append(
-                f"{table}: batch suppression de {len(ids)} en erreur, découpage en {midpoint} + {len(ids) - midpoint}."
-            )
-            self._delete_with_fallback(table, ids[:midpoint], results, pk_field, error_state)
-            self._delete_with_fallback(table, ids[midpoint:], results, pk_field, error_state)
+            self._record_write_error(table, rows, results, exc, error_state, attempted)
 
     def detect_conflicts(self, original, collected, pk_field='id'):
         """Détecte les conflits entre données originales et collectées"""

@@ -110,6 +110,30 @@ class MergerFailureTests(unittest.TestCase):
             'code': code, 'message': "Could not find the 'Date_statut' column" if code == 'PGRST204' else 'rejected',
         })
 
+    def test_pg_infos_merges_by_uuid_without_sending_local_ids(self):
+        client = client_module.PostgREST('http://localhost')
+        original = [{'id': 112, 'uuid_pg': 'existing-pg', 'nom_pg': 'Old'}]
+        collected = [
+            {'id': 999, 'uuid_pg': 'existing-pg', 'nom_pg': 'Updated'},
+            {'id': 112, 'uuid_pg': 'new-pg', 'nom_pg': 'New'},
+        ]
+        with patch.object(client, '_make_request', return_value=[]) as request:
+            result = workflow.MerginDataMerger(client).merge('pg_infos', original, collected)
+        self.assertEqual(result['pk_field_used'], 'uuid_pg')
+        self.assertEqual({(action['type'], action['id']) for action in result['actions']},
+                         {('inserted', 'new-pg'), ('updated', 'existing-pg')})
+        self.assertEqual(request.call_count, 2)
+        for call in request.call_args_list:
+            self.assertNotIn('id', call.kwargs['data'][0])
+        self.assertEqual(request.call_args_list[1].kwargs['params'], {'on_conflict': 'uuid_pg'})
+        self.assertEqual(collected[1]['id'], 112)
+
+    def test_merger_keeps_ids_when_they_are_part_of_the_conflict_key(self):
+        row = {'id': 112, 'uuid_pg': 'pg-1'}
+        for conflict_key in ('id', 'id, uuid_pg'):
+            with self.subTest(conflict_key=conflict_key):
+                self.assertEqual(self.merger._prepare_payload_rows([row], conflict_key), [row])
+
     def publish(self, rows=None, state=None):
         results = {'actions': [], 'steps': []}
         self.merger._insert_with_fallback('bosquet_gps', self.rows if rows is None else rows, results,
@@ -151,7 +175,7 @@ class MergerFailureTests(unittest.TestCase):
         self.assertTrue(result['actions'][0]['unconfirmed'])
         self.assertEqual(result['actions'][0]['count'], 116)
 
-    def test_bad_row_can_still_be_isolated_without_losing_valid_rows(self):
+    def test_bad_row_rejects_the_whole_batch_without_partial_replay(self):
         successful = []
 
         def insert(table, rows, **kwargs):
@@ -161,18 +185,38 @@ class MergerFailureTests(unittest.TestCase):
 
         self.client.insert.side_effect = insert
         result = self.publish(self.rows[:4])
-        self.assertEqual(successful, ['0', '1', '3'])
-        self.assertEqual(sum(action.get('count', 0) for action in result['actions'] if action['type'] == 'error'), 1)
+        self.client.insert.assert_called_once()
+        self.assertEqual(successful, [])
+        self.assertEqual(sum(action.get('count', 0) for action in result['actions'] if action['type'] == 'error'), 4)
+        self.assertIn('lot entier rejeté', result['actions'][0]['msg'])
+        self.assertFalse(result['actions'][0]['unconfirmed'])
 
     def test_repeated_error_counter_counts_failed_requests(self):
-        self.merger.REPEATED_ERROR_LIMIT = 2
         self.client.insert.side_effect = self.error('23502')
         state = {}
         result = self.publish(self.rows[:4], state)
         signature = self.merger._error_signature(self.client.insert.side_effect)
         self.assertEqual(state[signature], self.client.insert.call_count)
-        self.assertEqual(state[signature], 3)
+        self.assertEqual(state[signature], 1)
         self.assertEqual(sum(action['count'] for action in result['actions']), 4)
+
+    def test_failed_delete_does_not_retry_subsets(self):
+        self.client.delete.side_effect = self.error('23503', 409)
+        result = {'actions': [], 'steps': []}
+        self.merger._delete_with_fallback('bosquet_gps', ['one', 'two'], result,
+                                          pk_field='uuid_bosquet_gps')
+        self.client.delete.assert_called_once()
+        self.assertEqual(result['actions'][0]['count'], 2)
+        self.assertIn('lot entier rejeté', result['actions'][0]['msg'])
+
+    def test_nginx_timeout_is_unconfirmed_for_the_whole_batch(self):
+        self.client.insert.side_effect = client_module.PostgRESTError(
+            504, 'Gateway Timeout', '', 'POST', 'bosquet_gps', '<html>nginx timeout</html>',
+        )
+        result = self.publish()
+        self.client.insert.assert_called_once()
+        self.assertTrue(result['actions'][0]['unconfirmed'])
+        self.assertEqual(result['actions'][0]['count'], 116)
 
     def test_delete_schema_error_does_not_split_or_claim_replace_success(self):
         self.client.delete.side_effect = self.error('PGRST204')

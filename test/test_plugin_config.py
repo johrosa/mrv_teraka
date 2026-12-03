@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from plugin_config import PluginConfig, load_config
-from config_postgrest import normalize_layer_mapping
+from config_postgrest import normalize_layer_mapping, load_layer_mapping, _infer_pk_from_columns, UUID_FIELD_ALIASES
 from test_connection_session import client_module
 
 
@@ -22,12 +22,13 @@ def migration_methods(config):
     plugin = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'MrvTeraka')
     names = {
         '_do_migration_task', '_insert_rows_with_diagnostics', '_prepare_api_write_rows',
-        '_migration_error_signature', '_is_probably_row_level_postgrest_error',
+        '_migration_error_signature',
         '_prepare_migration_rows', 'conflict_field_for_mapping', 'mapping_columns',
         '_validate_migration_conflict_keys',
     }
     plugin.body = [node for node in plugin.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    namespace = {'CONFIG': config, 'PostgRESTError': client_module.PostgRESTError, 're': re}
+    namespace = {'CONFIG': config, 'PostgRESTError': client_module.PostgRESTError, 're': re,
+                 '_infer_pk_from_columns': _infer_pk_from_columns}
     exec(compile(ast.Module(body=[plugin], type_ignores=[]), str(ROOT / 'mrv_teraka.py'), 'exec'), namespace)
     return namespace['MrvTeraka']
 
@@ -79,7 +80,7 @@ class PluginConfigTests(unittest.TestCase):
         self.assertEqual(result['errors_count'], 0)
         self.assertEqual(result['status'], 'completed')
 
-    def test_configured_error_threshold_limits_recursive_diagnostics(self):
+    def test_rejected_batch_is_not_split_even_with_diagnostic_threshold(self):
         plugin = migration_methods(PluginConfig(migration_repeated_error_limit=1))
         plugin._format_postgrest_error = Mock(return_value='invalid row')
         client = Mock()
@@ -90,8 +91,8 @@ class PluginConfigTests(unittest.TestCase):
         self.assertEqual(plugin._insert_rows_with_diagnostics(
             client, 'test', [{'id': value} for value in range(4)], 'id', 'Test', 0, results,
         ), (0, 4))
-        self.assertEqual(client.insert.call_count, 5)
-        self.assertTrue(any('diagnostic limité' in line for line in results))
+        client.insert.assert_called_once()
+        self.assertTrue(any('Lot entier rejeté' in line for line in results))
 
     def test_commune_uses_unique_code_without_changing_primary_key(self):
         plugin = migration_methods(PluginConfig())()
@@ -116,6 +117,68 @@ class PluginConfigTests(unittest.TestCase):
             'endpoint': 'commune', 'columns': ['id', 'c_com'], 'conflict_field': 'id',
         })
         self.assertEqual(plugin.conflict_field_for_mapping(mapping), 'id')
+
+    def test_pg_infos_resume_uses_uuid_with_colliding_local_ids(self):
+        plugin_type = migration_methods(PluginConfig(migration_batch_size=1))
+        mapping = load_layer_mapping(str(ROOT))['pg_infos']
+        self.assertEqual(mapping['pk_field'], 'uuid_pg')
+        conflict_field = plugin_type().conflict_field_for_mapping(mapping)
+        self.assertEqual(conflict_field, 'uuid_pg')
+        client = client_module.PostgREST('http://localhost')
+        rows = [
+            {'id': 112, 'uuid_pg': 'already-imported', 'nom_pg': 'Existing'},
+            {'id': 112, 'uuid_pg': 'not-yet-imported', 'nom_pg': 'New'},
+        ]
+        task = Mock()
+        task.isCanceled.return_value = False
+        migration = [('PG', 'pg_infos', conflict_field, rows)]
+        with patch.object(client, '_make_request', side_effect=[[], RuntimeError('Read timed out')]) as request:
+            result = plugin_type._do_migration_task(task, migration, client)
+            self.assertEqual(result['errors_count'], 1)
+            self.assertEqual(request.call_count, 2)
+        # La reprise republie les mêmes UUID, sans imposer les ID QGIS.
+        with patch.object(client, '_make_request', return_value=[]) as request:
+            result = plugin_type._do_migration_task(task, migration, client)
+            self.assertEqual(result['errors_count'], 0)
+            self.assertEqual(request.call_count, 2)
+            for index, call in enumerate(request.call_args_list):
+                self.assertEqual(call.kwargs['params'], {'on_conflict': 'uuid_pg'})
+                self.assertEqual(call.kwargs['headers']['Prefer'], 'resolution=merge-duplicates')
+                self.assertEqual(call.kwargs['data'], [{
+                    'uuid_pg': rows[index]['uuid_pg'], 'nom_pg': rows[index]['nom_pg'],
+                }])
+        self.assertEqual([row['id'] for row in rows], [112, 112])
+
+    def test_pg_infos_uuid_is_not_inferred_from_a_foreign_key_on_another_table(self):
+        mapping = normalize_layer_mapping('PG membership', {
+            'endpoint': 'pg_membres', 'columns': ['id', 'uuid_pg', 'uuid_membre'],
+        })
+        self.assertEqual(mapping['pk_field'], 'id')
+        client = client_module.PostgREST('http://localhost')
+        self.assertEqual(client._infer_uuid_conflict_field('pg_infos', [{'id': 112, 'uuid_pg': 'pg-1'}]),
+                         'uuid_pg')
+        self.assertIsNone(client._infer_uuid_conflict_field('pg_membres', [{'id': 112, 'uuid_pg': 'pg-1'}]))
+
+    def test_all_known_business_uuid_aliases_are_shared_by_mapping_and_client(self):
+        plugin = migration_methods(PluginConfig())()
+        client = client_module.PostgREST('http://localhost')
+        for endpoint, uuid_field in UUID_FIELD_ALIASES.items():
+            with self.subTest(endpoint=endpoint):
+                mapping = normalize_layer_mapping(endpoint, {
+                    'endpoint': endpoint, 'columns': ['id', uuid_field, 'uuid_operateur'],
+                })
+                self.assertEqual(mapping['pk_field'], uuid_field)
+                self.assertEqual(plugin.conflict_field_for_mapping(mapping), uuid_field)
+                self.assertEqual(client._infer_uuid_conflict_field(endpoint, [{uuid_field: 'one'}]), uuid_field)
+                self.assertEqual(plugin._prepare_api_write_rows([{'id': 112, uuid_field: 'one'}], uuid_field),
+                                 [{uuid_field: 'one'}])
+                # Un UUID de relation seul ne suffit pas pour choisir cette clé.
+                self.assertIsNone(client._infer_uuid_conflict_field(endpoint, [{'uuid_operateur': 'one'}]))
+
+    def test_batch_normalization_preserves_id_in_composite_conflict_keys(self):
+        rows = [{'id': None, 'uuid_pg': 'one'}, {'id': 112, 'uuid_pg': 'two'}]
+        normalized = client_module.PostgREST._normalize_batch_object_keys(rows, 'id, uuid_pg')
+        self.assertEqual(normalized, rows)
 
     def test_commune_migration_preserves_server_identity(self):
         plugin = migration_methods(PluginConfig(migration_batch_size=2))
@@ -214,7 +277,7 @@ class PluginConfigTests(unittest.TestCase):
         ), (0, 2))
         client.insert.assert_called_once()
 
-    def test_unique_conflict_does_not_discard_other_valid_rows(self):
+    def test_unique_conflict_rejects_the_entire_batch_without_partial_replay(self):
         plugin = migration_methods(PluginConfig())
         plugin._format_postgrest_error = Mock(return_value='duplicate code')
         client = Mock()
@@ -231,8 +294,26 @@ class PluginConfigTests(unittest.TestCase):
         client.insert.side_effect = insert
         self.assertEqual(plugin._insert_rows_with_diagnostics(
             client, 'test', [{'id': value} for value in range(1, 5)], 'id', 'Test', 0, [],
-        ), (3, 1))
-        self.assertEqual(successful, [1, 3, 4])
+        ), (0, 4))
+        client.insert.assert_called_once()
+        self.assertEqual(successful, [])
+
+    def test_failed_batch_preserves_success_of_other_batches(self):
+        plugin = migration_methods(PluginConfig(migration_batch_size=2))
+        plugin._format_postgrest_error = Mock(return_value='constraint violation')
+        client = Mock()
+        error = client_module.PostgRESTError(
+            409, 'Conflict', '', 'POST', 'test', '', {'code': '23505', 'message': 'duplicate'},
+        )
+        client.insert.side_effect = [None, error, None]
+        task = Mock()
+        task.isCanceled.return_value = False
+        rows = [{'id': value} for value in range(6)]
+        result = plugin._do_migration_task(task, [('Test', 'test', 'id', rows)], client)
+        self.assertEqual([call.args[1] for call in client.insert.call_args_list],
+                         [rows[:2], rows[2:4], rows[4:]])
+        self.assertEqual(result['errors_count'], 2)
+        self.assertIn('4/6 ligne(s) confirmée(s)', result['results'][-1])
 
     def test_error_counter_counts_failed_requests_instead_of_rows(self):
         plugin = migration_methods(PluginConfig(migration_repeated_error_limit=2))
@@ -264,6 +345,22 @@ class PluginConfigTests(unittest.TestCase):
         self.assertIn('0 ligne(s) non publiée(s)', result['results'][-1])
         self.assertIn('100 ligne(s) au résultat non confirmé', result['results'][-1])
         self.assertFalse(any('erreur(s) de données' in line for line in result['results']))
+
+    def test_nginx_gateway_timeout_does_not_claim_rollback_or_retry(self):
+        plugin = migration_methods(PluginConfig())
+        client = Mock()
+        client.insert.side_effect = client_module.PostgRESTError(
+            504, 'Gateway Timeout', '', 'POST', 'pg_infos', '<html>nginx timeout</html>',
+        )
+        state, results = {}, []
+        self.assertEqual(plugin._insert_rows_with_diagnostics(
+            client, 'pg_infos', [{'uuid_pg': 'one'}, {'uuid_pg': 'two'}],
+            'uuid_pg', 'PG', 0, results, error_state=state,
+        ), (0, 2))
+        client.insert.assert_called_once()
+        self.assertEqual(state['_unconfirmed_rows'], 2)
+        self.assertIn('résultat non confirmé', results[0])
+        self.assertNotIn('Lot entier rejeté', results[0])
 
     def test_uuid_upsert_excludes_local_id_but_composite_id_key_preserves_it(self):
         plugin = migration_methods(PluginConfig())

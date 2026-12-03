@@ -12,6 +12,35 @@ MAPPING_FILENAME = 'layer_table_mapping.json'
 DEFAULT_GEOM_FIELD = None
 DEFAULT_PK_FIELD = 'id'
 
+# Noms métier vérifiés dans les modèles et les contraintes du schéma Teraka.
+# Ne jamais déduire la clé d'une table à partir d'un UUID de relation quelconque.
+UUID_FIELD_ALIASES = {
+    'rapportcluster': 'uuid_rapport_cluster',
+    'rapportclusterpg': 'uuid_rapport_cluster_pg',
+    'bien_fait_agroforesteries': 'uuid_bien',
+    'bosquet_evenement_document': 'uuid_bosquet_evenement_doc',
+    'bosquet_photo_document': 'uuid_bosquet_photo_doc',
+    'especes_arbres': 'uuid_espece',
+    'membre_inscrit': 'uuid_membre',
+    'pg_infos': 'uuid_pg',
+    'pg_membre_evenement': 'uuid_membre_event',
+    'pg_nouveau_membre': 'uuid_membre',
+    'pg_photo': 'uuid_photo',
+    'pg_photo_document': 'uuid_photo_document',
+    'pg_photo_membre_evenement': 'uuid_photo_membre_event',
+    'pg_statut_historique': 'uuid_pg_historique',
+    'pg_suivi_admin': 'uuid_suivi_admin',
+    'photo_autre_espece_arbre_baseline': 'uuid_autre_espece_arbre_baseline',
+    'photo_autre_espece_arbre_suivi': 'uuid_autre_espece_arbre_suivi',
+    'photo_liste_rouge_arbre_baseline': 'uuid_liste_rouge_arbre_baseline',
+    'photo_liste_rouge_arbre_suivi': 'uuid_liste_rouge_arbre_suivi',
+    'produits_arbres': 'uuid_produit_arbre',
+    'sourcing_graines': 'uuid_graine',
+    'sourcing_plants': 'uuid_plant',
+    'topographies': 'uuid_topo',
+    'utilisation_sol_bosquets': 'uuid_sol_use',
+}
+
 
 def normalize_api_columns(row, columns, drop_unknown=False):
     """Utiliser les noms exacts du schéma sans perdre une valeur par collision de casse."""
@@ -82,7 +111,8 @@ def _infer_pk_from_columns(endpoint: str, columns: list) -> str:
         return DEFAULT_PK_FIELD
     
     # Candidats pour la clé primaire UUID
-    candidates = [f'uuid_{endpoint_name}']
+    candidates = [UUID_FIELD_ALIASES[endpoint_name]] if endpoint_name in UUID_FIELD_ALIASES else []
+    candidates.append(f'uuid_{endpoint_name}')
     
     # Si l'endpoint se termine par 's', essayer sans le 's' (pluriel)
     if endpoint_name.endswith('s'):

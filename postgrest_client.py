@@ -17,6 +17,7 @@ import re
 import requests
 
 from .plugin_config import CONFIG
+from .config_postgrest import _infer_pk_from_columns
 
 
 LOGGER = logging.getLogger(__name__)
@@ -192,7 +193,7 @@ class PostgREST:
         return path, params
 
     def _infer_uuid_conflict_field(self, endpoint: str, payload: List[Dict[str, Any]]) -> Optional[str]:
-        """Retourne uuid_<endpoint> si ce champ est présent dans le payload."""
+        """Retourne la clé UUID métier connue pour cet endpoint."""
         endpoint_name = endpoint.strip('/').split('/')[-1].lower()
         if not endpoint_name:
             return None
@@ -202,14 +203,8 @@ class PostgREST:
             if isinstance(row, dict):
                 payload_columns.update(str(key).lower() for key in row.keys())
 
-        candidates = [f'uuid_{endpoint_name}']
-        if endpoint_name.endswith('s'):
-            candidates.append(f'uuid_{endpoint_name[:-1]}')
-
-        for candidate in candidates:
-            if candidate in payload_columns:
-                return candidate
-        return None
+        field = _infer_pk_from_columns(endpoint_name, list(payload_columns))
+        return field if field != 'id' else None
 
     def _make_request(
         self,
@@ -615,7 +610,8 @@ class PostgREST:
         # Si l'upsert est basé sur un UUID, ne pas garder id seulement sur
         # certaines lignes: id=NULL force PostgreSQL à recevoir NULL au lieu
         # de déclencher une valeur par défaut.
-        if conflict_field != 'id' and any(row.get('id') in (None, '') for row in rows):
+        conflict_columns = {column.strip() for column in conflict_field.split(',')}
+        if 'id' not in conflict_columns and any(row.get('id') in (None, '') for row in rows):
             for row in rows:
                 row.pop('id', None)
 
