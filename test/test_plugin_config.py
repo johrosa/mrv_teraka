@@ -332,6 +332,71 @@ class PluginConfigTests(unittest.TestCase):
         self.assertEqual(result['errors_count'], 2)
         self.assertIn('4/6 ligne(s) confirmée(s)', result['results'][-1])
 
+    def test_migration_isolates_bad_rows_only_after_user_choice(self):
+        plugin = migration_methods(PluginConfig())
+        plugin._format_postgrest_error = Mock(return_value='invalid row')
+        client, successful = Mock(), []
+        error = client_module.PostgRESTError(
+            409, 'Conflict', '', 'POST', 'test', '', {'code': '23505', 'message': 'duplicate'},
+        )
+
+        def insert(endpoint, rows, **kwargs):
+            if any(row['id'] == 2 for row in rows):
+                raise error
+            successful.extend(row['id'] for row in rows)
+
+        client.insert.side_effect = insert
+        choose = Mock(return_value=True)
+        task = Mock()
+        task.isCanceled.return_value = False
+        rows = [{'id': value} for value in range(4)]
+        result = plugin._do_migration_task(
+            task, [('Test', 'test', 'id', rows)], client, on_batch_error=choose,
+        )
+        choose.assert_called_once_with('test', error, 4)
+        self.assertEqual(successful, [0, 1, 3])
+        self.assertEqual(result['errors_count'], 1)
+        self.assertIn('3/4 ligne(s) confirmée(s)', result['results'][-1])
+
+    def test_migration_has_no_question_without_error(self):
+        plugin = migration_methods(PluginConfig())
+        choose, task, client = Mock(), Mock(), Mock()
+        task.isCanceled.return_value = False
+        plugin._do_migration_task(
+            task, [('Test', 'test', 'id', [{'id': 1}, {'id': 2}])], client, on_batch_error=choose,
+        )
+        choose.assert_not_called()
+
+    def test_migration_batch_choice_does_not_replay_the_rejected_rows(self):
+        plugin = migration_methods(PluginConfig())
+        plugin._format_postgrest_error = Mock(return_value='invalid row')
+        client, choose = Mock(), Mock(return_value=False)
+        client.insert.side_effect = client_module.PostgRESTError(
+            400, 'Bad Request', '', 'POST', 'test', '', {'code': '23502', 'message': 'required'},
+        )
+        self.assertEqual(plugin._insert_rows_with_diagnostics(
+            client, 'test', [{'id': 1}, {'id': 2}], 'id', 'Test', 0, [], on_batch_error=choose,
+        ), (0, 2))
+        choose.assert_called_once()
+        client.insert.assert_called_once()
+
+    def test_migration_does_not_offer_isolation_for_global_or_uncertain_errors(self):
+        plugin = migration_methods(PluginConfig())
+        plugin._format_postgrest_error = Mock(return_value='global error')
+        for error in (
+            RuntimeError('Read timed out'),
+            client_module.PostgRESTError(403, 'Forbidden', '', 'POST', 'test', '', {'code': '42501'}),
+            client_module.PostgRESTError(500, 'Error', '', 'POST', 'test', '', {'code': '21000'}),
+        ):
+            with self.subTest(error=error):
+                client, choose = Mock(), Mock(return_value=True)
+                client.insert.side_effect = error
+                plugin._insert_rows_with_diagnostics(
+                    client, 'test', [{'id': 1}, {'id': 2}], 'id', 'Test', 0, [], on_batch_error=choose,
+                )
+                choose.assert_not_called()
+                client.insert.assert_called_once()
+
     def test_error_counter_counts_failed_requests_instead_of_rows(self):
         plugin = migration_methods(PluginConfig(migration_repeated_error_limit=2))
         plugin._format_postgrest_error = Mock(return_value='permission denied')

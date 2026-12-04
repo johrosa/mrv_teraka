@@ -123,6 +123,38 @@
                 "external_url"
             ]
         },
+        "petit_groupe_infos": {
+            "endpoint": "petit_groupe_infos",
+            "pk_field": "id",
+            "columns": [
+                "id",
+                "uuid_pg",
+                "uuid_operateur",
+                "uuid_verificateur",
+                "date_saisie",
+                "date_verification",
+                "operateur_id",
+                "c_com",
+                "code_pg",
+                "nom_pg",
+                "fokontany",
+                "village",
+                "date_inscription",
+                "annee_inscription",
+                "lieu_inscription",
+                "date_contrat_ges",
+                "statut_pg",
+                "date_statut",
+                "representant_pg",
+                "contact_representant_pg",
+                "objectif_plantation_5_ans",
+                "remarque",
+                "nom_cluster",
+                "region",
+                "district",
+                "commune"
+            ]
+        },
         "django_content_type": {
             "endpoint": "django_content_type",
             "pk_field": "id",
@@ -139,6 +171,47 @@
                 "id",
                 "uuid_pg_quantif",
                 "uuid_membre"
+            ]
+        },
+        "v_arbres_webmap": {
+            "endpoint": "v_arbres_webmap",
+            "geom_field": "geom",
+            "pk_field": "id",
+            "columns": [
+                "id",
+                "uuid_arbre_gps",
+                "numero_arbre",
+                "code_arbre",
+                "uuid_bosquet_gps",
+                "code_bosquet",
+                "espece",
+                "nom_vernaculaire",
+                "genre",
+                "nom_scientifique",
+                "statut_espece",
+                "age_arbre",
+                "circonference_cm",
+                "hauteur_m",
+                "statut_arbre",
+                "sponsor",
+                "photo_arbre",
+                "liste_rouge",
+                "liste_verte",
+                "liste_blanche",
+                "liste_grise",
+                "liste_noire",
+                "categorie_espece",
+                "liste",
+                "forme_arbre",
+                "nom_membre",
+                "commune",
+                "district",
+                "region",
+                "c_com",
+                "geom",
+                "geom_4326",
+                "latitude",
+                "longitude"
             ]
         },
         "arbre_suivi": {
@@ -683,6 +756,25 @@
                 "remarque"
             ]
         },
+        "v_bosquets_webmap_info": {
+            "endpoint": "v_bosquets_webmap_info",
+            "geom_field": "geom",
+            "pk_field": "id",
+            "columns": [
+                "id_bosquet",
+                "uuid_bosquet_gps",
+                "code_bosquet",
+                "nom_membre",
+                "surface_parcelle_ha",
+                "type_plantation",
+                "photo_membre",
+                "c_com",
+                "region",
+                "district",
+                "commune",
+                "geom"
+            ]
+        },
         "photo_bosquet_suivi": {
             "endpoint": "photo_bosquet_suivi",
             "pk_field": "id",
@@ -775,19 +867,6 @@
                 "uuid_utilisation_arbre"
             ]
         },
-        "distrits": {
-            "endpoint": "distrits",
-            "geom_field": "geom",
-            "pk_field": "id",
-            "columns": [
-                "id",
-                "uuid_dist",
-                "c_dist",
-                "geom",
-                "region",
-                "district"
-            ]
-        },
         "bosquet_area_inventaire_espece": {
             "endpoint": "bosquet_area_inventaire_espece",
             "pk_field": "id",
@@ -838,15 +917,6 @@
                 "event_date",
                 "hash_version",
                 "hash_time"
-            ]
-        },
-        "django_session": {
-            "endpoint": "django_session",
-            "pk_field": "id",
-            "columns": [
-                "session_key",
-                "session_data",
-                "expire_date"
             ]
         },
         "dataset_mrv_externe": {
@@ -1246,20 +1316,6 @@
                 "uuid_lutte_nuisible"
             ]
         },
-        "commune": {
-            "endpoint": "commune",
-            "geom_field": "geom",
-            "pk_field": "id",
-            "columns": [
-                "id",
-                "uuid_com",
-                "c_com",
-                "geom",
-                "region",
-                "district",
-                "commune"
-            ]
-        },
         "membre_suivi_produit_arbre": {
             "endpoint": "membre_suivi_produit_arbre",
             "pk_field": "id",
@@ -1337,21 +1393,16 @@
             "pk_field": "id",
             "columns": [
                 "id",
-                "operateur_id",
-                "c_com",
                 "uuid_membre",
-                "uuid_pg",
+                "c_com",
                 "uuid_operateur",
                 "uuid_verificateur",
                 "date_saisie",
+                "uuid_pg",
                 "code_pg",
                 "nom_pg",
                 "statut_membre",
                 "date_statut",
-                "statut_actif",
-                "region",
-                "district",
-                "commune",
                 "fokontany",
                 "village",
                 "nom_membre",
@@ -1361,9 +1412,9 @@
                 "annee_naissance",
                 "cin",
                 "tel",
-                "date_contractualisation",
                 "annee_inscription",
                 "lieu_inscription",
+                "date_contractualisation",
                 "pepinieriste",
                 "leader",
                 "agent_cluster",
@@ -1376,7 +1427,13 @@
                 "utilisation_arbres",
                 "plantation_arbres_1an",
                 "plantation_arbres_5ans",
-                "remarque"
+                "remarque",
+                "region",
+                "district",
+                "commune",
+                "statut_actif",
+                "uuid_verficateur",
+                "url_photo_membre"
             ]
         },
         "answer_sourcing_graine_arbre_baseline": {
@@ -1421,6 +1478,39 @@
                 "autre",
                 "uuid_bienfait_agrofor",
                 "uuid_membre"
+            ]
+        },
+        "v_bosquet_details": {
+            "endpoint": "v_bosquet_details",
+            "geom_field": "geom",
+            "pk_field": "id",
+            "columns": [
+                "id",
+                "uuid_bosquet_gps",
+                "code_bosquet",
+                "num_bosquet",
+                "area_ha",
+                "statut_bosquet",
+                "date_creation",
+                "type_approche_carbone",
+                "statut_eligibilite_carbone",
+                "uuid_membre",
+                "nom_prenom_membre",
+                "genre_membre",
+                "statut_membre",
+                "type_plantation",
+                "commune",
+                "district",
+                "region",
+                "c_com",
+                "total_arbres",
+                "arbres_vivants",
+                "arbres_morts",
+                "taux_survie_bosquet",
+                "geom",
+                "geom_4326",
+                "lat_centre",
+                "lng_centre"
             ]
         },
         "pg_suivi_admin": {
@@ -1473,18 +1563,6 @@
                 "c_com",
                 "chemin",
                 "external_url"
-            ]
-        },
-        "regions": {
-            "endpoint": "regions",
-            "geom_field": "geom",
-            "pk_field": "id",
-            "columns": [
-                "id",
-                "uuid_reg",
-                "c_reg",
-                "geom",
-                "region"
             ]
         },
         "gazette": {
@@ -1707,10 +1785,6 @@
                 "c_com",
                 "code_pg",
                 "nom_pg",
-                "nom_cluster",
-                "region",
-                "district",
-                "commune",
                 "fokontany",
                 "village",
                 "date_inscription",
@@ -1722,7 +1796,11 @@
                 "representant_pg",
                 "contact_representant_pg",
                 "objectif_plantation_5_ans",
-                "remarque"
+                "remarque",
+                "nom_cluster",
+                "region",
+                "district",
+                "commune"
             ]
         },
         "answer_nuisible_bosquet_suivi": {
@@ -1792,6 +1870,16 @@
                 "c_com",
                 "uuid_bosquet_suivi",
                 "uuid_produit_arbre"
+            ]
+        },
+        "region": {
+            "endpoint": "region",
+            "geom_field": "geom",
+            "pk_field": "id",
+            "columns": [
+                "gid",
+                "adm1_en",
+                "geom"
             ]
         },
         "future_bosquet": {
@@ -2070,7 +2158,7 @@
             "pk_field": "id",
             "columns": [
                 "id",
-                "uuid_arbre_baseline",
+                "uuid_arbre",
                 "operateur_id",
                 "c_com",
                 "uuid_arbre_gps",
@@ -2141,6 +2229,17 @@
                 "comptable"
             ]
         },
+        "district": {
+            "endpoint": "district",
+            "geom_field": "geom",
+            "pk_field": "id",
+            "columns": [
+                "gid",
+                "adm1_en",
+                "adm2_en",
+                "geom"
+            ]
+        },
         "type_doc_foncier": {
             "endpoint": "type_doc_foncier",
             "pk_field": "id",
@@ -2203,7 +2302,7 @@
             "pk_field": "id",
             "columns": [
                 "id",
-                "uuid_bosquet_baseline",
+                "uuid_bosquet",
                 "uuid_bosquet_gps",
                 "uuid_operateur",
                 "uuid_verificateur",
@@ -2385,7 +2484,9 @@
                 "date_categorie",
                 "services_ecosystemiques_prioritaires_et_usages",
                 "source_iucn",
-                "source_inaturalist"
+                "source_inaturalist",
+                "liste_grise",
+                "liste_noire"
             ]
         },
         "foncier_legals": {
@@ -2487,6 +2588,31 @@
                 "uuid_lutte_nuisible"
             ]
         },
+        "v_pg_details": {
+            "endpoint": "v_pg_details",
+            "geom_field": "geom",
+            "pk_field": "id",
+            "columns": [
+                "id",
+                "uuid_pg",
+                "code_pg",
+                "nom_pg",
+                "statut_pg",
+                "c_com",
+                "commune",
+                "district",
+                "region",
+                "total_membres",
+                "membres_femmes",
+                "membres_hommes",
+                "is_quantifie",
+                "uuid_pg_gps",
+                "geom",
+                "geom_4326",
+                "latitude",
+                "longitude"
+            ]
+        },
         "photo_pepiniere": {
             "endpoint": "photo_pepiniere",
             "pk_field": "id",
@@ -2531,21 +2657,16 @@
             "pk_field": "id",
             "columns": [
                 "id",
-                "operateur_id",
-                "c_com",
                 "uuid_membre",
-                "uuid_pg",
+                "c_com",
                 "uuid_operateur",
                 "uuid_verificateur",
                 "date_saisie",
+                "uuid_pg",
                 "code_pg",
                 "nom_pg",
                 "statut_membre",
                 "date_statut",
-                "statut_actif",
-                "region",
-                "district",
-                "commune",
                 "fokontany",
                 "village",
                 "nom_membre",
@@ -2555,9 +2676,9 @@
                 "annee_naissance",
                 "cin",
                 "tel",
-                "date_contractualisation",
                 "annee_inscription",
                 "lieu_inscription",
+                "date_contractualisation",
                 "pepinieriste",
                 "leader",
                 "agent_cluster",
@@ -2570,7 +2691,12 @@
                 "utilisation_arbres",
                 "plantation_arbres_1an",
                 "plantation_arbres_5ans",
-                "remarque"
+                "remarque",
+                "region",
+                "district",
+                "commune",
+                "statut_actif",
+                "uuid_verficateur"
             ]
         },
         "pg_nouveau_membre": {
@@ -2643,7 +2769,8 @@
                 "operateur_id",
                 "type_approche_carbone",
                 "statut_eligibilite_carbone",
-                "date_classification_carbone"
+                "date_classification_carbone",
+                "type_plantation"
             ]
         },
         "membre_suivi": {
@@ -2693,7 +2820,9 @@
                 "numero_arbre",
                 "statut_arbre",
                 "cause_statut",
-                "date_statut"
+                "date_statut",
+                "sponsor",
+                "url_photo"
             ]
         },
         "photo_doc_foncier": {

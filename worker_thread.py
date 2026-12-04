@@ -4,8 +4,51 @@ Système de threads pour les tâches longues avec support d'annulation.
 Évite le gel de l'interface QGIS pendant les opérations longues.
 """
 
-from qgis.PyQt.QtCore import QThread, pyqtSignal, QObject
+from qgis.PyQt.QtCore import QThread, pyqtSignal, pyqtSlot, QObject, Qt
+from threading import Event
 import traceback
+
+
+class ErrorIsolationPrompt(QObject):
+    """Demande un choix au premier rejet, sur le thread de l'interface."""
+
+    requested = pyqtSignal(object)
+
+    def __init__(self, choose):
+        super().__init__()
+        self.choose = choose
+        self.is_cancelled = lambda: False
+        self._choice = None
+        self.requested.connect(self._answer, Qt.QueuedConnection)
+
+    @pyqtSlot(object)
+    def _answer(self, request):
+        if request['done'].is_set():
+            return
+        try:
+            if not self.is_cancelled() and self._choice is None:
+                self._choice = bool(self.choose(request['table'], request['error'], request['count']))
+            request['choice'] = bool(self._choice)
+        except Exception as exc:
+            request['failure'] = exc
+        finally:
+            request['done'].set()
+
+    def __call__(self, table, error, count):
+        if self._choice is not None:
+            return self._choice
+        request = {'table': table, 'error': error, 'count': count, 'done': Event(), 'choice': False}
+        if QThread.currentThread() == self.thread():
+            self._answer(request)
+        else:
+            self.requested.emit(request)
+            while not request['done'].wait(0.1):
+                if self.is_cancelled():
+                    request['done'].set()
+                    return False
+        if 'failure' in request:
+            raise request['failure']
+        return request['choice']
 
 
 class WorkerSignals(QObject):

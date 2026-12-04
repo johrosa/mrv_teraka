@@ -2537,6 +2537,30 @@ class MrvTeraka:
         self.sync_validated_data_to_backend()
         self.set_progress(0)
 
+    def choose_error_isolation(self, table, error, count):
+        """Choisir le traitement des erreurs sur le thread de l'interface."""
+        dialog = QMessageBox(self.iface.mainWindow())
+        dialog.setWindowTitle(self.tr(u'Gestion des erreurs'))
+        dialog.setIcon(QMessageBox.Question)
+        dialog.setText(self.tr(u'Le lot de {count} ligne(s) pour {table} a été rejeté.').format(
+            count=count, table=table,
+        ))
+        dialog.setInformativeText(self.tr(
+            u'Annulation par lots : si une ligne échoue, tout son lot est rejeté ; '
+            u'les autres lots continuent.\n\n'
+            u'Isolation des erreurs : les lots rejetés sont divisés pour publier '
+            u'les lignes valides et signaler les lignes fautives. '
+            u'Ce mode peut prendre plus de temps.\n\n'
+            u'Le choix sera conservé pour cette opération.'
+        ))
+        dialog.setDetailedText(str(error))
+        batch_button = dialog.addButton(self.tr(u'Annulation par lots'), QMessageBox.AcceptRole)
+        isolate_button = dialog.addButton(self.tr(u'Isolation des erreurs'), QMessageBox.ActionRole)
+        dialog.setDefaultButton(batch_button)
+        dialog.setEscapeButton(batch_button)
+        dialog.exec_()
+        return dialog.clickedButton() == isolate_button
+
     def push_project_data_to_backend(self, selected_mappings=None):
         """Pousse les données sélectionnées vers le backend API."""
         if not self.check_api_auth():
@@ -2699,11 +2723,15 @@ class MrvTeraka:
             ).format(count=len(migration_data), rows=total_rows)
         )
 
+        from .worker_thread import ErrorIsolationPrompt
+        error_prompt = ErrorIsolationPrompt(self.choose_error_isolation)
         self.active_migration_task = QgsTask.fromFunction(
             self.tr(u'Migration des données MrvTeraka'), self._do_migration_task,
             migration_data=migration_data, postgrest_client=self.postgrest,
+            on_batch_error=error_prompt,
             on_finished=self._on_migration_finished
         )
+        error_prompt.is_cancelled = self.active_migration_task.isCanceled
         QgsApplication.taskManager().addTask(self.active_migration_task)
         if self.dockwidget:
             self.dockwidget.merginResultsTextEdit.setPlainText(self.tr(u"Migration en cours..."))
@@ -2885,12 +2913,15 @@ class MrvTeraka:
     @staticmethod
     def _insert_rows_with_diagnostics(
         postgrest_client, endpoint, rows, conflict_field, layer_name, start_idx, results,
-        error_state=None, repeated_error_limit=None
+        error_state=None, repeated_error_limit=None, isolate_errors=False, is_cancelled=None,
+        on_batch_error=None
     ):
-        """Publier un lot atomique sans rejouer un sous-ensemble après rejet."""
+        """Publier un lot, avec isolation des erreurs de données si demandée."""
         if repeated_error_limit is None:
             repeated_error_limit = CONFIG.migration_repeated_error_limit
         if not rows:
+            return 0, 0
+        if is_cancelled is not None and is_cancelled():
             return 0, 0
 
         error_state = error_state if error_state is not None else {}
@@ -2931,6 +2962,29 @@ class MrvTeraka:
                 return 0, len(rows)
 
             error_state[signature] = error_state.get(signature, 0) + 1
+            row_error = str(exc.code or '') in {
+                '23503', '23505', '23502', '22P02', '22007', '22008', '22003', '23514',
+            }
+            if row_error and len(rows) > 1 and on_batch_error is not None:
+                isolate_errors = on_batch_error(endpoint, exc, len(rows))
+            if isolate_errors and row_error and len(rows) > 1:
+                middle = len(rows) // 2
+                results.append(
+                    f"🔎 {layer_name} -> {endpoint}: isolation des erreurs, "
+                    f"découpage du paquet {start_idx + 1}-{start_idx + len(rows)} en deux."
+                )
+                inserted, errors = 0, 0
+                for offset, subset in ((0, rows[:middle]), (middle, rows[middle:])):
+                    subset_inserted, subset_errors = MrvTeraka._insert_rows_with_diagnostics(
+                        postgrest_client, endpoint, subset, conflict_field, layer_name,
+                        start_idx + offset, results, error_state=error_state,
+                        repeated_error_limit=repeated_error_limit, isolate_errors=True,
+                        is_cancelled=is_cancelled,
+                    )
+                    inserted += subset_inserted
+                    errors += subset_errors
+                return inserted, errors
+
             error_msg = MrvTeraka._format_postgrest_error(
                 exc, layer_name, endpoint, start_idx, start_idx + len(rows), rows
             )
@@ -2940,7 +2994,7 @@ class MrvTeraka:
             return 0, len(rows)
 
     @staticmethod
-    def _do_migration_task(task, migration_data, postgrest_client):
+    def _do_migration_task(task, migration_data, postgrest_client, isolate_errors=False, on_batch_error=None):
         results, errors_count = [], 0
         chunk_size = CONFIG.migration_batch_size
         repeated_error_limit = CONFIG.migration_repeated_error_limit
@@ -2981,7 +3035,12 @@ class MrvTeraka:
                     results,
                     error_state=error_state,
                     repeated_error_limit=repeated_error_limit,
+                    isolate_errors=isolate_errors,
+                    is_cancelled=task.isCanceled,
+                    on_batch_error=on_batch_error,
                 )
+                if task.isCanceled():
+                    return {'results': results, 'status': 'canceled'}
                 migrated_count += inserted
                 layer_errors += row_errors
                 errors_count += row_errors
@@ -3505,6 +3564,9 @@ class MrvTeraka:
             )
             return
 
+        from .worker_thread import ErrorIsolationPrompt
+        error_prompt = ErrorIsolationPrompt(self.choose_error_isolation)
+
         sync_payloads = []
         if isinstance(self.current_validated_data, dict) and not is_geojson(self.current_validated_data):
             for endpoint, data in self.current_validated_data.items():
@@ -3636,8 +3698,10 @@ class MrvTeraka:
                         f"Chargement {endpoint}: API indisponible, snapshot local utilisé ({exc})."
                     )
 
-                worker.update_progress(int((i/total)*100), f"Publication {endpoint}: batchs API et isolation des erreurs.")
-                merge_results = self.merge_validated_data_no_ui(mapping, original_data, validated_data)
+                worker.update_progress(int((i/total)*100), f"Publication {endpoint}: envoi des lots API.")
+                merge_results = self.merge_validated_data_no_ui(
+                    mapping, original_data, validated_data, on_batch_error=error_prompt,
+                )
                 if merge_results:
                     all_merge_results.append(merge_results)
 
@@ -3652,16 +3716,17 @@ class MrvTeraka:
 
         from .worker_thread import Worker
         self.sync_worker = Worker(multi_sync_task)
+        error_prompt.is_cancelled = lambda: self.sync_worker.is_cancelled
         self.sync_worker.signals.finished.connect(on_sync_finished)
         self.sync_worker.signals.error.connect(on_sync_error)
         self.sync_worker.signals.progress.connect(on_sync_progress)
         self.sync_worker.start()
 
-    def merge_validated_data_no_ui(self, mapping, original, validated):
+    def merge_validated_data_no_ui(self, mapping, original, validated, on_batch_error=None):
         """Fusionne les données validées sans ouvrir de widget depuis un worker."""
         table = mapping.get('endpoint') if isinstance(mapping, dict) else str(mapping)
         pk_field = mapping.get('pk_field', 'id') if isinstance(mapping, dict) else 'id'
-        merger = MerginDataMerger(self.postgrest)
+        merger = MerginDataMerger(self.postgrest, on_batch_error=on_batch_error)
         merge_results = merger.merge(table, original or [], validated or [], strategy='merge', pk_field=pk_field)
         if self.current_project_id:
             self.mergin_manager.merge_data(self.current_project_id, merge_results)
@@ -3685,6 +3750,9 @@ class MrvTeraka:
             )
 
             if reply == QMessageBox.Yes:
+                from .worker_thread import ErrorIsolationPrompt
+                error_prompt = ErrorIsolationPrompt(self.choose_error_isolation)
+                merger = MerginDataMerger(self.postgrest, on_batch_error=error_prompt)
                 merge_results = merger.merge(table, original, validated, strategy='merge', pk_field=pk_field)
                 if self.current_project_id:
                     self.mergin_manager.merge_data(self.current_project_id, merge_results)

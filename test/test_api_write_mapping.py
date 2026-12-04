@@ -221,6 +221,75 @@ class MergerFailureTests(unittest.TestCase):
         self.assertEqual(state[signature], 1)
         self.assertEqual(sum(action['count'] for action in result['actions']), 4)
 
+    def test_isolation_publishes_valid_rows_and_reports_only_the_bad_row(self):
+        choose = Mock(return_value=True)
+        self.merger = workflow.MerginDataMerger(self.client, on_batch_error=choose)
+        error = self.error('23505', 409)
+        successful = []
+
+        def insert(table, rows, **kwargs):
+            if any(row['uuid_bosquet_gps'] == '2' for row in rows):
+                raise error
+            successful.extend(row['uuid_bosquet_gps'] for row in rows)
+
+        self.client.insert.side_effect = insert
+        result = self.publish(self.rows[:4])
+        choose.assert_called_once_with('bosquet_gps', error, 4)
+        self.assertEqual(successful, ['0', '1', '3'])
+        failures = [action for action in result['actions'] if action['type'] == 'error']
+        self.assertEqual(sum(action['count'] for action in failures), 1)
+        self.assertIn('uuid_bosquet_gps=2', failures[0]['msg'])
+
+    def test_question_is_delayed_until_a_rejection_and_answer_is_reused(self):
+        choose = Mock(return_value=False)
+        self.merger = workflow.MerginDataMerger(self.client, on_batch_error=choose)
+        self.publish(self.rows[:4])
+        choose.assert_not_called()
+        self.client.insert.reset_mock()
+        self.client.insert.side_effect = self.error('23505', 409)
+        self.publish(self.rows[:4])
+        self.publish(self.rows[4:8])
+        choose.assert_called_once()
+        self.assertEqual(self.client.insert.call_count, 2)
+
+    def test_delete_isolation_keeps_successful_deletions(self):
+        choose = Mock(return_value=True)
+        merger = workflow.MerginDataMerger(self.client, on_batch_error=choose)
+        successful = []
+
+        def delete(table, filters, **kwargs):
+            ids = filters['id'][4:-1].split(',')
+            if '2' in ids:
+                raise self.error('23503', 409)
+            successful.extend(ids)
+
+        self.client.delete.side_effect = delete
+        result = {'actions': [], 'steps': []}
+        merger._delete_with_fallback('test', [1, 2, 3, 4], result)
+        choose.assert_called_once()
+        self.assertEqual(successful, ['1', '3', '4'])
+        self.assertEqual(sum(a.get('count', 0) for a in result['actions'] if a['type'] == 'error'), 1)
+
+    def test_isolation_stops_splitting_repeated_errors_at_configured_limit(self):
+        self.merger = workflow.MerginDataMerger(self.client, isolate_errors=True)
+        self.client.insert.side_effect = self.error('23502')
+        with patch.object(workflow, 'CONFIG', PluginConfig(migration_repeated_error_limit=1)):
+            result = self.publish(self.rows[:4])
+        self.assertEqual(self.client.insert.call_count, 3)
+        self.assertEqual(sum(a['count'] for a in result['actions']), 4)
+
+    def test_global_and_uncertain_errors_never_offer_partial_replay(self):
+        for error in (self.error('PGRST204'), self.error('42501', 403),
+                      self.error('21000', 500), RuntimeError('Read timed out')):
+            with self.subTest(error=error):
+                choose = Mock(return_value=True)
+                self.merger = workflow.MerginDataMerger(self.client, on_batch_error=choose)
+                self.client.insert.reset_mock()
+                self.client.insert.side_effect = error
+                self.publish(self.rows[:4])
+                choose.assert_not_called()
+                self.client.insert.assert_called_once()
+
     def test_failed_delete_does_not_retry_subsets(self):
         self.client.delete.side_effect = self.error('23503', 409)
         result = {'actions': [], 'steps': []}

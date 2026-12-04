@@ -266,7 +266,7 @@ les journaux Python. Si le fichier est absent ou illisible, les défauts sont ut
 | Section | Paramètre | Défaut | Rôle |
 |---------|-----------|--------|------|
 | `migration` | `batch_size` | 500 | Nombre maximal d'entités par requête de migration ou de fusion Mergin |
-| `migration` | `repeated_error_limit` | 10 | Seuil de requêtes rejetées avec la même erreur avant de limiter le diagnostic |
+| `migration` | `repeated_error_limit` | 10 | Seuil de requêtes rejetées avec la même erreur avant de limiter l'isolation |
 | `postgrest` | `page_size` | 500 | Nombre d'enregistrements demandés par page |
 | `postgrest` | `reference_page_size` | 100 | Taille maximale des pages de référence BDD avant validation, plafonnée par `page_size` |
 | `postgrest` | `read_retries` | 3 | Reprises supplémentaires par page de lecture en HTTP 502/503 ou connexion interrompue |
@@ -277,8 +277,12 @@ les journaux Python. Si le fichier est absent ou illisible, les défauts sont ut
 | `postgrest` | `connection_check_interval` | 60 | Intervalle de vérification de connexion, en secondes |
 
 Par exemple, définissez `batch_size = 200` pour envoyer au maximum 200 entités
-par requête. Les lots sont envoyés successivement; en cas d'erreur de données,
-ils peuvent être divisés en lots plus petits pour isoler les lignes en échec.
+par requête. Les lots sont envoyés successivement. Au premier rejet d'un lot
+pour une erreur de données, le plugin demande de choisir « Annulation par lots »
+(le lot rejeté n'est pas repris, les autres lots continuent) ou « Isolation des
+erreurs » (division du lot pour publier les lignes valides et signaler les lignes
+en échec). Ce choix vaut pour la migration ou la synchronisation en cours et
+n'est pas demandé lorsque la publication réussit.
 Les appels Python peuvent toujours préciser `page_size` ou `timeout` explicitement.
 Les correspondances couches/tables restent définies dans `layer_table_mapping.json`.
 Les noms des champs sont alignés sur la casse exacte des colonnes du mapping
