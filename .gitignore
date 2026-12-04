@@ -5,6 +5,7 @@ __pycache__/
 .vscode/
 *.pytest_cache/
 .DS_Store
+dist/
 mergin_workflows/projects/*
 mergin_workflows/backups/*
 !mergin_workflows/projects/.gitkeep

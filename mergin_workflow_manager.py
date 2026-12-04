@@ -146,12 +146,15 @@ class MerginWorkflowManager:
         project_path = os.path.join(self.projects_dir, project_id)
         sync_file = os.path.join(project_path, 'sync_results.json')
 
-        sync_results['synced_at'] = datetime.datetime.now().isoformat()
+        completed = sync_results.get('status', 'synced') == 'synced'
+        timestamp_key = 'synced_at' if completed else 'attempted_at'
+        sync_results[timestamp_key] = datetime.datetime.now().isoformat()
 
         with open(sync_file, 'w', encoding='utf-8') as f:
             json.dump(sync_results, f, ensure_ascii=False, indent=2)
 
-        self.update_stage(project_id, 7)  # Synchronisation
+        if completed:
+            self.update_stage(project_id, 7)  # Synchronisation
 
     def update_stage(self, project_id, stage):
         """Met à jour l'étape du projet"""
@@ -288,10 +291,11 @@ class MerginWorkflowManager:
 class MerginDataMerger:
     """Gère la fusion des données collectées avec la base de données"""
 
-    def __init__(self, postgrest_client, isolate_errors=False, on_batch_error=None):
+    def __init__(self, postgrest_client, isolate_errors=False, on_batch_error=None, is_cancelled=None):
         self.postgrest = postgrest_client
         self.on_batch_error = on_batch_error
         self.isolate_errors = None if on_batch_error is not None else isolate_errors
+        self.is_cancelled = is_cancelled if is_cancelled is not None else lambda: False
 
     @staticmethod
     def _chunks(items, size):
@@ -392,7 +396,7 @@ class MerginDataMerger:
         return False
 
     def _insert_with_fallback(self, table, rows, results, action_type, pk_field='id', upsert=False, error_state=None):
-        if not rows:
+        if not rows or self.is_cancelled():
             return
 
         error_state = error_state if error_state is not None else {}
@@ -426,7 +430,7 @@ class MerginDataMerger:
 
     def _delete_with_fallback(self, table, ids, results, pk_field='id', error_state=None):
         ids = [d_id for d_id in ids if d_id is not None]
-        if not ids:
+        if not ids or self.is_cancelled():
             return
 
         error_state = error_state if error_state is not None else {}

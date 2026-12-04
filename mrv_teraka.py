@@ -3583,9 +3583,9 @@ class MrvTeraka:
         
         def on_sync_finished(results):
             self.dockwidget.autoSyncButton.setEnabled(True)
-            self.set_progress(100, "✅ Synchronisation terminée")
-            self.set_sync_ready(False)
-            self.current_validated_data = None
+            if results is None:
+                self.set_sync_ready(True)
+                return
             total_actions = sum(len(r.get('actions', [])) for r in (results or []))
             sync_steps = [
                 step
@@ -3607,6 +3607,9 @@ class MrvTeraka:
                 if action.get('type') == 'error'
             ]
             if error_actions:
+                self.set_sync_ready(True)
+                self.set_progress(100, "⚠️ Synchronisation terminée avec erreurs")
+                self.dockwidget.set_status_message("Synchronisation partielle", color="orange")
                 error_row_count = sum(int(action.get('count') or 1) for action in error_actions)
                 report = "\n".join(
                     "{}{}".format(
@@ -3626,6 +3629,9 @@ class MrvTeraka:
                     self.tr(f"{total_actions} action(s) traitée(s), {error_row_count} ligne(s) en erreur.\n\n{report}")
                 )
             else:
+                self.set_progress(100, "✅ Synchronisation terminée")
+                self.set_sync_ready(False)
+                self.current_validated_data = None
                 self.show_info(
                     self.tr(u'Synchronisation terminée'),
                     self.tr(f"{total_actions} action(s) effectuée(s) vers le backend.")
@@ -3635,6 +3641,11 @@ class MrvTeraka:
             self.dockwidget.autoSyncButton.setEnabled(True)
             self.dockwidget.set_status_message("❌ Erreur de synchronisation", color="red")
             self.show_error("Erreur de synchronisation", f"{exc}\n\n{tb}")
+
+        def on_sync_cancelled():
+            self.dockwidget.autoSyncButton.setEnabled(True)
+            self.set_sync_ready(True)
+            self.dockwidget.set_status_message("Synchronisation annulée", color="orange")
 
         def on_sync_progress(value, message):
             self.set_progress(value, message)
@@ -3669,6 +3680,8 @@ class MrvTeraka:
 
             total = len(sync_payloads)
             for i, (mapping, validated_data) in enumerate(sync_payloads):
+                if worker.is_cancelled:
+                    return None
                 if not isinstance(mapping, dict):
                     continue
 
@@ -3690,7 +3703,7 @@ class MrvTeraka:
                     if self.is_empty_filter(filters):
                         original_data = []
                     else:
-                        original_data = self.postgrest.select(endpoint, filters=filters)
+                        original_data = self.postgrest.select(endpoint, filters=filters, show_error_ui=False)
                 except Exception as exc:
                     original_data = full_original_data.get(endpoint) if isinstance(full_original_data, dict) else []
                     worker.update_progress(
@@ -3701,14 +3714,21 @@ class MrvTeraka:
                 worker.update_progress(int((i/total)*100), f"Publication {endpoint}: envoi des lots API.")
                 merge_results = self.merge_validated_data_no_ui(
                     mapping, original_data, validated_data, on_batch_error=error_prompt,
+                    is_cancelled=lambda: worker.is_cancelled,
                 )
                 if merge_results:
                     all_merge_results.append(merge_results)
 
+            if worker.is_cancelled:
+                return None
             if all_merge_results and self.current_project_id:
                 total_actions = sum(len(r.get('actions', [])) for r in all_merge_results)
+                has_errors = any(
+                    action.get('type') == 'error'
+                    for result in all_merge_results for action in result.get('actions', [])
+                )
                 self.mergin_manager.sync_to_api(self.current_project_id, {
-                    'status': 'synced',
+                    'status': 'partial' if has_errors else 'synced',
                     'merged_actions': total_actions,
                     'timestamp': str(__import__('datetime').datetime.now())
                 })
@@ -3719,14 +3739,15 @@ class MrvTeraka:
         error_prompt.is_cancelled = lambda: self.sync_worker.is_cancelled
         self.sync_worker.signals.finished.connect(on_sync_finished)
         self.sync_worker.signals.error.connect(on_sync_error)
+        self.sync_worker.signals.cancelled.connect(on_sync_cancelled)
         self.sync_worker.signals.progress.connect(on_sync_progress)
         self.sync_worker.start()
 
-    def merge_validated_data_no_ui(self, mapping, original, validated, on_batch_error=None):
+    def merge_validated_data_no_ui(self, mapping, original, validated, on_batch_error=None, is_cancelled=None):
         """Fusionne les données validées sans ouvrir de widget depuis un worker."""
         table = mapping.get('endpoint') if isinstance(mapping, dict) else str(mapping)
         pk_field = mapping.get('pk_field', 'id') if isinstance(mapping, dict) else 'id'
-        merger = MerginDataMerger(self.postgrest, on_batch_error=on_batch_error)
+        merger = MerginDataMerger(self.postgrest, on_batch_error=on_batch_error, is_cancelled=is_cancelled)
         merge_results = merger.merge(table, original or [], validated or [], strategy='merge', pk_field=pk_field)
         if self.current_project_id:
             self.mergin_manager.merge_data(self.current_project_id, merge_results)

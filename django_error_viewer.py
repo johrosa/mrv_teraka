@@ -10,7 +10,10 @@ from qgis.PyQt.QtWidgets import (
     QTextEdit, QTabWidget, QGroupBox, QFormLayout, QMessageBox
 )
 from qgis.PyQt.QtGui import QFont, QColor
-from qgis.PyQt.QtWebEngineWidgets import QWebEngineView
+try:
+    from qgis.PyQt.QtWebEngineWidgets import QWebEngineView
+except ImportError:
+    QWebEngineView = None
 import json
 import html
 from .utils import Utils

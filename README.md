@@ -293,6 +293,39 @@ Les erreurs globales de colonne/schéma, de droits ou de passerelle arrêtent la
 publication de la table sans isolation ligne par ligne. Seules les erreurs SQL
 de valeurs ou de contraintes sont isolées par découpage; le seuil de diagnostic
 compte les requêtes rejetées. Un résultat d'écriture incertain n'est pas rejoué.
+Après une publication partielle, les données validées restent disponibles pour
+une reprise et la mission n'est pas marquée comme synchronisée. L'annulation
+interrompt les nouvelles écritures et réactive le bouton de synchronisation.
+
+### Copie QGIS 4 et vérifications
+
+La copie QGIS 4 est générée séparément, à partir des sources courantes :
+
+```powershell
+python scripts/check_stability.py
+python scripts/build_qgis4.py
+& 'C:\Program Files\QGIS 4.0.0\bin\python-qgis.bat' "$PWD\scripts\check_qgis4.py"
+```
+
+Le dossier `dist/qgis4/mrv_teraka_qgis4` contient le plugin adapté à Qt 6 et
+`dist/qgis4/mrv_teraka_qgis4.zip` est installable dans QGIS 4 avec
+**Extensions → Installer/Gérer les extensions → Installer depuis un ZIP**.
+Les sources QGIS 3 restent à la racine. Modifier ces sources puis régénérer la
+copie ; les fichiers générés dans `dist` ne sont pas suivis par Git.
+
+Le script adapte les imports, les énumérations Qt/QGIS, les types des champs,
+les dialogues et les signaux de cases à cocher. Il inclut les modules nécessaires,
+les ressources, la configuration et les traductions compilées, sans les projets
+terrain, les sauvegardes ni les profils utilisateur. Le manifeste
+`qgis4-build.json` conserve les empreintes des sources utilisées.
+La déclaration de compatibilité suit le
+[guide officiel QGIS 4](https://plugins.qgis.org/docs/migrate-qgis4).
+
+Les vérifications QGIS 4 utilisent un profil temporaire et Qt en mode sans fenêtre.
+Elles couvrent le chargement des modules et ressources, les dialogues, les couches
+en mémoire, la validation, les workers et le choix après erreur. Elles n'envoient
+aucune donnée au serveur et n'installent aucune dépendance. Le paquet reste déclaré
+expérimental jusqu'à validation du workflow complet avec le backend et Mergin Maps.
 
 Toutes les lectures de tables, y compris `select_with_ui`, utilisent la pagination.
 Sans filtre géographique sélectionné, toutes les lignes des tables choisies sont
